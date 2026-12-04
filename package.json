@@ -1,0 +1,12 @@
+{
+  "name": "lifecheck",
+  "version": "1.0.0",
+  "description": "Pensioner proof-of-life with on-device liveness and CAIMEx-powered ID checks, fraud review and multilingual help.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  }
+}
