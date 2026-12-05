@@ -293,6 +293,8 @@ export interface UssdRequest {
   text: string;
   /** Demo only: last verification per pensioner ID from the web app's storage, so both channels agree. */
   known?: Record<string, string>;
+  /** Pensioner IDs that currently have an enrolled voiceprint. */
+  voiceEnrolled?: string[];
   /** false: reply at once and skip the CAIMEx follow-up (the caller sends the same request again with wait=true
    *  to get the SMS), so the screen updates as fast as a real gateway. Default true. */
   wait?: boolean;
@@ -458,6 +460,7 @@ export type StateResponse =
       agents: Omit<Agent, "pin">[];
       verifications: StoredVerification[];
       faces: Record<string, number[]>;
+      voices?: Record<string, number[]>;
       faceFailures: Record<string, number>;
       sms: StoredSms[];
       ussd: { bookings: UssdBooking[]; reports: UssdReport[]; sms: (UssdSms & { at: string })[] };
@@ -468,6 +471,8 @@ export type DbOp =
   | { op: "addVerification"; record: StoredVerification }
   | { op: "updateVerification"; ref: string; review: { status: "approved" | "rejected"; by: string; at: string } }
   | { op: "enrollFace"; pensionerId: string; descriptor: number[] }
+  | { op: "enrollVoice"; pensionerId: string; embedding: number[]; enrolledBy?: string }
+  | { op: "clearVoice"; pensionerId: string }
   | { op: "faceFailure"; pensionerId: string }
   | { op: "addSms"; channel: "web" | "ussd"; to: string; text: string; at: string; ai?: AiMeta }
   | { op: "ussdBooking"; booking: UssdBooking }

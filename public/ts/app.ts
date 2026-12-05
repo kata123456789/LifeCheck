@@ -992,6 +992,7 @@ function viewAgentPensioner(p: Pensioner): void {
       <dt>Last proof of life</dt><dd>${fmtDate(s.last)}</dd>
       <dt>Status</dt><dd>${statusPill(p)}</dd>
       <dt>Reference face</dt><dd>${store.getFace(p.id) ? "Enrolled" : "Not yet enrolled. This capture will enrol it."}</dd>
+      <dt>Reference voice</dt><dd id="agent-voice-dd">${store.getVoice(p.id) ? "Enrolled" : "Not yet enrolled"}</dd>
     </dl>
 
     <h2 class="h3">1 · Check the ID card</h2>
@@ -1009,6 +1010,9 @@ function viewAgentPensioner(p: Pensioner): void {
     <h2 class="h3">2 · Capture the live face</h2>
     <label class="check" id="manual-wrap" hidden><input type="checkbox" id="manual" /><span id="manual-text">I checked the original ID card by hand and it matches this record.</span></label>
     <button class="btn btn-primary btn-lg" id="cap" disabled>Capture live face</button>
+
+    <h2 class="h3" style="margin-top:1.5rem">3 · Enrol voiceprint (for basic-phone calls)</h2>
+    <div id="agent-voice-box"></div>
   </section>`);
 
   const manual = $<HTMLInputElement>("#manual");
@@ -1062,6 +1066,151 @@ function viewAgentPensioner(p: Pensioner): void {
     const idDocument: IdDocumentStatus = v === "match" ? "match" : v === "mismatch" ? "mismatch" : "manual";
     viewAgentCapture(p, idDocument);
   });
+
+  // Guided 9s voiceprint enrolment + 4s verification test before saving to Supabase
+  const voiceState: {
+    step: "idle" | "preview" | "recording" | "ready" | "testing";
+    embedding: number[] | null;
+    audioUrl: string | null;
+    testPct: number | null;
+    error: string;
+    countdown: number;
+  } = { step: "idle", embedding: null, audioUrl: null, testPct: null, error: "", countdown: 0 };
+
+  const renderVoiceBox = () => {
+    const box = $opt("#agent-voice-box");
+    const dd = $opt("#agent-voice-dd");
+    if (!box) return;
+    const enrolled = Boolean(store.getVoice(p.id));
+    if (dd) dd.textContent = enrolled ? "Enrolled" : "Not yet enrolled";
+    const first = p.name.split(" ")[0];
+    const readPrompt = `My name is ${p.name} and I live in ${p.district}. Today I am completing my LifeCheck voice enrolment so I can confirm my pension by phone.`;
+    const testPrompt = `Hello LifeCheck, this is ${first} calling from ${p.district} today.`;
+
+    if (voiceState.step === "preview") {
+      box.innerHTML = `
+        <p class="small"><strong>Prepare to read aloud:</strong> have ${esc(first)} read the sentence below naturally in a quiet spot, then press <strong>Start 9s recording</strong>.</p>
+        <blockquote class="small" style="margin:0.5rem 0;padding:0.6rem 0.8rem;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:6px">"${esc(readPrompt)}"</blockquote>
+        <div class="row" style="margin-top:0.6rem">
+          <button type="button" class="btn btn-primary" id="av-begin">Start 9s recording</button>
+          <button type="button" class="btn btn-ghost" id="av-cancel">Cancel</button>
+        </div>`;
+      $opt("#av-begin")?.addEventListener("click", startGuidedEnroll);
+      $opt("#av-cancel")?.addEventListener("click", () => { voiceState.step = "idle"; renderVoiceBox(); });
+      return;
+    }
+
+    if (voiceState.step === "recording") {
+      box.innerHTML = `
+        <p class="small"><strong>Read aloud clearly (${voiceState.countdown}s remaining):</strong></p>
+        <blockquote class="small" style="margin:0.5rem 0;padding:0.6rem 0.8rem;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:6px">"${esc(readPrompt)}"</blockquote>
+        <p class="muted small">Recording microphone audio...</p>`;
+      return;
+    }
+
+    if (voiceState.step === "ready" || voiceState.step === "testing") {
+      const testPassed = voiceState.testPct !== null && voiceState.testPct >= 62;
+      box.innerHTML = `
+        <p class="small"><strong>1. Listen back to the 9-second sample:</strong></p>
+        ${voiceState.audioUrl ? `<audio controls src="${voiceState.audioUrl}" style="width:100%;margin:0.4rem 0;height:36px"></audio>` : ""}
+        <p class="small" style="margin-top:0.6rem"><strong>2. Test recognition before saving:</strong> have ${esc(first)} say: <em>"${esc(testPrompt)}"</em></p>
+        ${voiceState.testPct !== null ? `<p class="small">Test match score: <span class="pill ${testPassed ? "ok" : "warn"}">${voiceState.testPct}% ${testPassed ? "Recognised" : "Too low — redo in a quieter spot"}</span></p>` : ""}
+        ${voiceState.error ? `<p class="small warn">${esc(voiceState.error)}</p>` : ""}
+        <div class="row" style="margin-top:0.6rem">
+          <button type="button" class="btn btn-ghost" id="av-test" ${voiceState.step === "testing" ? "disabled" : ""}>${voiceState.step === "testing" ? "Testing (4s)..." : "Run 4s voice test"}</button>
+          <button type="button" class="btn btn-primary" id="av-save" ${!voiceState.embedding || voiceState.step === "testing" ? "disabled" : ""}>Save voiceprint</button>
+          <button type="button" class="btn btn-ghost" id="av-redo" ${voiceState.step === "testing" ? "disabled" : ""}>Redo</button>
+        </div>`;
+
+      $opt("#av-test")?.addEventListener("click", async () => {
+        if (!voiceState.embedding) return;
+        voiceState.step = "testing";
+        voiceState.error = "";
+        renderVoiceBox();
+        try {
+          const clip = await voice.recordEnrollmentClip(4000);
+          const testEmb = await voice.extractSpeakerEmbedding(clip.audioUrl);
+          const sim = voice.cosineSimilarity(voiceState.embedding, testEmb);
+          voiceState.testPct = sim !== null ? Math.round(sim * 100) : null;
+        } catch (e) {
+          voiceState.error = e instanceof Error ? e.message : String(e);
+        }
+        voiceState.step = "ready";
+        renderVoiceBox();
+      });
+
+      $opt("#av-save")?.addEventListener("click", () => {
+        if (!voiceState.embedding) return;
+        const agentId = session.agent?.id;
+        store.enrollVoice(p.id, voiceState.embedding, voiceState.audioUrl ?? undefined, agentId);
+        voiceState.step = "idle";
+        voiceState.embedding = null;
+        voiceState.testPct = null;
+        renderVoiceBox();
+      });
+
+      $opt("#av-redo")?.addEventListener("click", () => {
+        voiceState.step = "preview";
+        voiceState.embedding = null;
+        voiceState.audioUrl = null;
+        voiceState.testPct = null;
+        voiceState.error = "";
+        renderVoiceBox();
+      });
+      return;
+    }
+
+    const savedUrl = store.getVoiceSample(p.id);
+    box.innerHTML = `
+      <p class="muted small">Record a guided 9-second speech sample so ${esc(first)} can verify their identity by voice on a basic phone (*384*55#).</p>
+      <div class="row" style="align-items:center">
+        <span class="small">Status: ${enrolled ? `<span class="pill ok">Enrolled</span>` : `<span class="pill">Not enrolled</span>`}</span>
+        <button type="button" class="btn btn-ghost" id="av-start">${enrolled ? "Re-enrol voiceprint" : "Enrol voiceprint (9s)"}</button>
+        ${enrolled ? `<button type="button" class="btn btn-ghost small" id="av-clear">Clear</button>` : ""}
+      </div>
+      ${savedUrl ? `<audio controls src="${savedUrl}" style="width:100%;margin-top:0.5rem;height:36px"></audio>` : ""}
+      ${voiceState.error ? `<p class="small warn">${esc(voiceState.error)}</p>` : ""}`;
+
+    $opt("#av-start")?.addEventListener("click", () => {
+      voiceState.step = "preview";
+      voiceState.error = "";
+      renderVoiceBox();
+    });
+    $opt("#av-clear")?.addEventListener("click", () => {
+      store.clearVoice(p.id);
+      renderVoiceBox();
+    });
+  };
+
+  const startGuidedEnroll = async () => {
+    voiceState.step = "recording";
+    voiceState.error = "";
+    voiceState.testPct = null;
+    voiceState.countdown = 9;
+    renderVoiceBox();
+    const timer = setInterval(() => {
+      if (voiceState.countdown > 1) {
+        voiceState.countdown--;
+        renderVoiceBox();
+      }
+    }, 1000);
+    try {
+      const clip = await voice.recordEnrollmentClip(9000);
+      clearInterval(timer);
+      voiceState.audioUrl = clip.audioUrl;
+      const box = $opt("#agent-voice-box");
+      if (box) box.innerHTML = `<p class="muted small"><span class="spinner"></span> Extracting 512-d WavLM speaker voiceprint...</p>`;
+      voiceState.embedding = await voice.extractSpeakerEmbedding(clip.audioUrl);
+      voiceState.step = "ready";
+    } catch (e) {
+      clearInterval(timer);
+      voiceState.step = "idle";
+      voiceState.error = `Could not record voiceprint: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    renderVoiceBox();
+  };
+
+  renderVoiceBox();
 }
 
 function getGps(agent: AgentSession): Promise<Gps> {
@@ -1351,43 +1500,15 @@ function viewUssd(): void {
     if (!box) return;
     const p = selectedPensioner();
     if (!p) {
-      box.innerHTML = `<p class="muted small">Prototype voiceprint: select a registered pensioner number to cache a reference voice sample.</p>`;
+      box.innerHTML = `<p class="muted small">Voiceprint: select a registered pensioner number to check enrolment status.</p>`;
       return;
     }
     const enrolled = Boolean(store.getVoice(p.id));
-    const sampleUrl = store.getVoiceSample(p.id);
     box.innerHTML = `
       <div class="row" style="margin-top:0.75rem;justify-content:space-between;align-items:center">
-        <span class="small"><strong>Prototype voiceprint:</strong> ${enrolled ? `<span class="pill ok">Cached</span>` : `<span class="pill">Not enrolled</span>`}</span>
-        <div class="row">
-          <button type="button" class="btn btn-ghost small" id="voice-enroll-btn">${enrolled ? "Re-record sample" : "Record voice sample"}</button>
-          ${enrolled ? `<button type="button" class="btn btn-ghost small" id="voice-clear-btn">Clear</button>` : ""}
-        </div>
-      </div>
-      ${sampleUrl ? `<audio controls src="${sampleUrl}" style="width:100%;margin-top:0.5rem;height:36px"></audio>` : ""}
-      <p class="muted small" id="voice-enroll-status"></p>`;
-    $opt("#voice-enroll-btn")?.addEventListener("click", async () => {
-      const btn = $<HTMLButtonElement>("#voice-enroll-btn");
-      const status = $<HTMLElement>("#voice-enroll-status");
-      btn.disabled = true;
-      status.textContent = "Speak naturally for 4.5 seconds to record your voice sample...";
-      try {
-        const clip = await voice.recordEnrollmentClip(4500);
-        status.textContent = "Computing 512-d speaker voiceprint (WavLM x-vector)...";
-        const embedding = await voice.extractSpeakerEmbedding(clip.audioUrl);
-        store.enrollVoice(p.id, embedding, clip.audioUrl);
-        renderEnrollBox();
-        const nextStatus = $opt("#voice-enroll-status");
-        if (nextStatus) nextStatus.textContent = "Voiceprint cached (WavLM 512-d speaker x-vector).";
-      } catch (e) {
-        status.textContent = `Could not enroll voiceprint: ${e instanceof Error ? e.message : String(e)}`;
-        btn.disabled = false;
-      }
-    });
-    $opt("#voice-clear-btn")?.addEventListener("click", () => {
-      store.clearVoice(p.id);
-      renderEnrollBox();
-    });
+        <span class="small"><strong>Voiceprint:</strong> ${enrolled ? `<span class="pill ok">Enrolled</span>` : `<span class="pill">Not enrolled</span>`}</span>
+        ${enrolled ? "" : `<a href="#/agent" class="btn btn-ghost small">Enrol via agent</a>`}
+      </div>`;
   };
 
   let activeVad: { cancel: () => void } | null = null;
@@ -1409,6 +1530,20 @@ function viewUssd(): void {
     stopMedia();
     const panel = $opt("#voice-call-panel");
     if (!panel) return;
+    if (!store.getVoice(vc.pensionerId)) {
+      panel.classList.remove("hidden");
+      panel.innerHTML = `
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <h2 class="h3">Live voice check</h2>
+          <span class="pill warn">Not enrolled</span>
+        </div>
+        <p class="small">No voiceprint is enrolled for ${esc(vc.pensionerName)}. Please visit an agent to enrol a voiceprint first, or use the face life check.</p>
+        <div class="row">
+          <a href="#/self" class="btn btn-primary">Try face life check</a>
+          <a href="#/agent" class="btn btn-ghost">Enrol via agent</a>
+        </div>`;
+      return;
+    }
     panel.classList.remove("hidden");
 
     const history: VoiceTurnMessage[] = [];
@@ -1718,7 +1853,8 @@ function viewUssd(): void {
   }
 
   const request = async () => {
-    const req = { sessionId: st.sessionId, phoneNumber: st.phone, text: st.keys.join("*"), known: store.lastVerifiedMap() };
+    const voiceEnrolled = PENSIONERS.filter((p) => Boolean(store.getVoice(p.id))).map((p) => p.id);
+    const req = { sessionId: st.sessionId, phoneNumber: st.phone, text: st.keys.join("*"), known: store.lastVerifiedMap(), voiceEnrolled };
     st.phase = "busy";
     show("USSD code running…");
     const r = await ai.ussd({ ...req, wait: false });

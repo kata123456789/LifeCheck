@@ -41,7 +41,7 @@ export function validateDbOp(raw: Obj): DbOp {
       if (!isObj(raw.record)) throw new Error("record required");
       const r = raw.record;
       ref(r.ref); str(r.pensionerId, 30, "pensionerId"); iso(r.timestamp, "timestamp"); iso(r.validUntil, "validUntil");
-      if (r.channel !== "self" && r.channel !== "agent") throw new Error("bad channel");
+      if (r.channel !== "self" && r.channel !== "agent" && r.channel !== "voice") throw new Error("bad channel");
       if (!isObj(r.review)) throw new Error("review required");
       if (r.snapshot != null && (typeof r.snapshot !== "string" || !/^data:image\/(jpeg|png|webp);base64,/.test(r.snapshot))) throw new Error("bad snapshot");
       if (JSON.stringify(r).length > MAX_RECORD_BYTES) throw new Error("record too large");
@@ -57,6 +57,14 @@ export function validateDbOp(raw: Obj): DbOp {
       if (!Array.isArray(d) || d.length < 8 || d.length > 1024 || !d.every((x) => typeof x === "number" && Number.isFinite(x))) throw new Error("bad descriptor");
       return { op: "enrollFace", pensionerId: str(raw.pensionerId, 30, "pensionerId"), descriptor: d as number[] };
     }
+    case "enrollVoice": {
+      const e = raw.embedding;
+      if (!Array.isArray(e) || e.length < 8 || e.length > 1024 || !e.every((x) => typeof x === "number" && Number.isFinite(x))) throw new Error("bad embedding");
+      const enrolledBy = optStr(raw.enrolledBy, 30);
+      return { op: "enrollVoice", pensionerId: str(raw.pensionerId, 30, "pensionerId"), embedding: e as number[], ...(enrolledBy ? { enrolledBy } : {}) };
+    }
+    case "clearVoice":
+      return { op: "clearVoice", pensionerId: str(raw.pensionerId, 30, "pensionerId") };
     case "faceFailure":
       return { op: "faceFailure", pensionerId: str(raw.pensionerId, 30, "pensionerId") };
     case "addSms": {

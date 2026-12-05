@@ -257,11 +257,15 @@ const api: Record<string, Handler> = {
       try { Object.assign(known, await DB.lastVerifiedMap()); }
       catch (e) { console.error("Supabase verifications:", caimex.errorMessage(e)); }
     }
+    const voiceEnrolled = Array.isArray(body.voiceEnrolled)
+      ? body.voiceEnrolled.filter((x): x is string => typeof x === "string").slice(0, 200)
+      : [];
     const r = U.handleUssd({
       sessionId: String(body.sessionId ?? "").slice(0, 64),
       phoneNumber: phone,
       text: String(body.text ?? "").slice(0, 500),
       known,
+      voiceEnrolled,
     });
     const out: UssdResponse = { reply: r.reply, sms: [] };
     if (r.sms) out.sms.push({ to: phone, text: r.sms, ai: aiMeta("template") });

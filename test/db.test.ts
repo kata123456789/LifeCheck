@@ -38,7 +38,11 @@ test("validateDbOp rejects bad writes", () => {
   assert.throws(() => validateDbOp({ op: "updateVerification", ref: "PL-2026-000001", review: { status: "pending", by: "AG-1021", at: NOW.toISOString() } }), /approved or rejected/);
   assert.throws(() => validateDbOp({ op: "updateVerification", ref: "x'; drop", review: { status: "approved", by: "AG-1021", at: NOW.toISOString() } }), /bad ref/);
   assert.throws(() => validateDbOp({ op: "enrollFace", pensionerId: "63-123456-A-42", descriptor: ["a"] }), /bad descriptor/);
+  assert.throws(() => validateDbOp({ op: "enrollVoice", pensionerId: "63-123456-A-42", embedding: ["a"] }), /bad embedding/);
+  assert.equal(validateDbOp({ op: "enrollVoice", pensionerId: "63-123456-A-42", embedding: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], enrolledBy: "AG-1021" }).op, "enrollVoice");
+  assert.equal(validateDbOp({ op: "clearVoice", pensionerId: "63-123456-A-42" }).op, "clearVoice");
   const rec = buildSeed(NOW).verifications[0] as unknown as Record<string, unknown>;
+  assert.equal(validateDbOp({ op: "addVerification", record: { ...rec, channel: "voice" } }).op, "addVerification");
   assert.throws(() => validateDbOp({ op: "addVerification", record: { ...rec, snapshot: "javascript:alert(1)" } }), /bad snapshot/);
   assert.throws(() => validateDbOp({ op: "addVerification", record: { ...rec, snapshot: `data:image/jpeg;base64,${"A".repeat(500_000)}` } }), /too large/);
   const sms = validateDbOp({ op: "addSms", channel: "web", to: "+263 77 123 4567", text: "hi", at: NOW.toISOString(), ai: { source: "caimex" } });

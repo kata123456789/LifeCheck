@@ -129,9 +129,10 @@ type SharedState = Extract<StateResponse, { db: "supabase" }>;
 
 export async function getState(): Promise<SharedState> {
   await loadRegistry(true);
-  const [vs, faces, fails, sms, bookings, reports] = await Promise.all([
+  const [vs, faces, voices, fails, sms, bookings, reports] = await Promise.all([
     rest<{ record: Record<string, unknown> }[]>("GET", "verifications?select=record&order=verified_at.asc&limit=500"),
     rest<{ pensioner_id: string; descriptor: number[] }[]>("GET", "face_templates?select=pensioner_id,descriptor"),
+    rest<{ pensioner_id: string; embedding: number[] }[]>("GET", "voice_templates?select=pensioner_id,embedding").catch(() => []),
     rest<{ pensioner_id: string; count: number }[]>("GET", "face_failures?select=pensioner_id,count"),
     rest<{ channel: string; phone: string; body: string; sent_at: string; ai: unknown }[]>("GET", "sms_log?select=channel,phone,body,sent_at,ai&order=sent_at.asc&limit=500"),
     rest<(ReturnType<typeof bookingToRow>)[]>("GET", "ussd_bookings?select=*&order=booked_at.asc"),
@@ -143,6 +144,7 @@ export async function getState(): Promise<SharedState> {
     agents: AGENTS.map(({ pin: _pin, ...a }) => a),
     verifications: vs.map((v) => v.record),
     faces: Object.fromEntries(faces.map((f) => [f.pensioner_id, f.descriptor])),
+    voices: Object.fromEntries(voices.map((v) => [v.pensioner_id, v.embedding])),
     faceFailures: Object.fromEntries(fails.map((f) => [f.pensioner_id, f.count])),
     sms: sms.filter((m) => m.channel === "web").map((m) => ({ to: m.phone, text: m.body, at: m.sent_at })),
     ussd: {
@@ -190,6 +192,15 @@ export async function applyOp(op: DbOp): Promise<void> {
     }
     case "enrollFace":
       return void await rest("POST", "face_templates", { pensioner_id: op.pensionerId, descriptor: op.descriptor, enrolled_at: new Date().toISOString() }, UPSERT);
+    case "enrollVoice":
+      return void await rest("POST", "voice_templates", {
+        pensioner_id: op.pensionerId,
+        embedding: op.embedding,
+        enrolled_by: op.enrolledBy ?? null,
+        enrolled_at: new Date().toISOString(),
+      }, UPSERT);
+    case "clearVoice":
+      return void await rest("DELETE", `voice_templates?pensioner_id=eq.${enc(op.pensionerId)}`);
     case "faceFailure": {
       const rows = await rest<{ count: number }[]>("GET", `face_failures?select=count&pensioner_id=eq.${enc(op.pensionerId)}`);
       return void await rest("POST", "face_failures", { pensioner_id: op.pensionerId, count: (rows[0]?.count ?? 0) + 1, updated_at: new Date().toISOString() }, UPSERT);
@@ -214,6 +225,7 @@ export async function seedDemo(now = new Date()): Promise<void> {
   await Promise.all([
     rest("DELETE", "verifications?ref=not.is.null"),
     rest("DELETE", "face_templates?pensioner_id=not.is.null"),
+    rest("DELETE", "voice_templates?pensioner_id=not.is.null").catch(() => {}),
     rest("DELETE", "face_failures?pensioner_id=not.is.null"),
     rest("DELETE", "sms_log?id=not.is.null"),
     rest("DELETE", "ussd_bookings?ref=not.is.null"),

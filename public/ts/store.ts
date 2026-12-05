@@ -75,6 +75,8 @@ function apply(s: Extract<StateResponse, { db: "supabase" }>): void {
   state = {
     verifications: s.verifications as unknown as VerificationRecord[],
     faces: s.faces,
+    voices: s.voices ?? {},
+    voiceSamples: state.voiceSamples,
     sms: s.sms,
     faceFailures: s.faceFailures,
     ussd: s.ussd,
@@ -186,20 +188,23 @@ export function getVoiceSample(pensionerId: string): string | null {
   return state.voiceSamples?.[pensionerId] || null;
 }
 
-export function enrollVoice(pensionerId: string, embedding: ArrayLike<number>, audioUrl?: string): void {
+export function enrollVoice(pensionerId: string, embedding: ArrayLike<number>, audioUrl?: string, enrolledBy?: string): void {
+  const vec = Array.from(embedding);
   state.voices ||= {};
-  state.voices[pensionerId] = Array.from(embedding);
+  state.voices[pensionerId] = vec;
   if (audioUrl) {
     state.voiceSamples ||= {};
     state.voiceSamples[pensionerId] = audioUrl;
   }
   save();
+  write({ op: "enrollVoice", pensionerId, embedding: vec, ...(enrolledBy ? { enrolledBy } : {}) });
 }
 
 export function clearVoice(pensionerId: string): void {
   if (state.voices && pensionerId in state.voices) delete state.voices[pensionerId];
   if (state.voiceSamples && pensionerId in state.voiceSamples) delete state.voiceSamples[pensionerId];
   save();
+  write({ op: "clearVoice", pensionerId });
 }
 
 export function addVerification(rec: VerificationRecord): VerificationRecord {

@@ -55,7 +55,10 @@ This file tracks workflow rules, features completed, decisions made, and work in
 - **Hands-free live call & on-device voice biometrics (`public/ts/voice.ts`, `public/ts/store.ts`):**
   - `openMicStream` + `listenWithVad` provide a continuous, hands-free conversation loop: the user clicks **Answer call** once, CAIMEx speaks (selecting the most natural neural/online browser voice available), and Web Audio RMS Voice Activity Detection automatically detects speech start (for exact response latency) and stops on ~1.4s of silence.
   - `extractSpeakerEmbedding` runs `Xenova/wavlm-base-plus-sv` (`AutoProcessor` + `AutoModelForXVector`) in the browser to compute 512-d speaker x-vectors (with no weak fallback), while browser `SpeechRecognition` transcribes the caller's speech in real time.
-  - Caches prototype voiceprints and `<audio controls>` playback samples per pensioner in `localStorage` (`enrollVoice` / `getVoice` / `getVoiceSample` / `clearVoice`) in the `Calling from` panel.
+- **Agent-assisted voice enrolment & Supabase persistence (`supabase/migrations/001_voice_templates.sql`, `server/db.ts`, `server/dbops.ts`, `public/ts/app.ts`):**
+  - Agents record a guided 9-second speech sample for a pensioner in `#/agent`, play it back, run a 4-second verification test to confirm recognition (`>= 62%`), and save the 512-d embedding to Supabase (`voice_templates`, with `localStorage` fallback).
+  - `#/ussd` shows a read-only voiceprint status pill and directs unenrolled callers to an agent.
+  - Added `supabase/migrations/001_voice_templates.sql` (without modifying `supabase/schema.sql`) to create `voice_templates` and allow `'voice'` in `verifications.channel`.
 - **CAIMEx conversation & strict deterministic scoring (`server/prompts.ts`, `server/logic.ts`, `server.ts`):**
   - `POST /api/voice-check` selects randomized everyday topics (`VOICE_TOPICS`), conducts an adaptive conversation in EN/SN/ND where CAIMEx decides `done` once sufficient speech (`wordCount` / `spokenMs`, up to 5 turns) is collected, and generates comprehensive explanations when answers are generic or off-topic.
   - `POST /api/voice-score` (`evaluateVoiceCheck`) enforces strict thresholds across voice similarity (45%, `>= 0.62`), response timing (25%, flagging delays `> 8000ms` to deter external TTS/voice cloning), and conversational relevance (30%).

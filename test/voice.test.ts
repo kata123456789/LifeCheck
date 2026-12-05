@@ -14,12 +14,23 @@ import { PENSIONERS } from "../shared/registry.ts";
 
 const REGISTERED = PENSIONERS[0];
 
-test("USSD option 6 starts a voice call for registered callers in en, sn, nd", () => {
+test("USSD option 6 blocks call when no voiceprint is enrolled and starts call when enrolled", () => {
   for (const [key, lang] of [["1", "en"], ["2", "sn"], ["3", "nd"]] as const) {
+    const blocked = handleUssd({
+      sessionId: `voice-none-${lang}`,
+      phoneNumber: REGISTERED.phone,
+      text: `${key}*6`,
+      voiceEnrolled: [],
+    });
+    assert.ok(blocked.reply.startsWith("END "), `expected END when unenrolled for ${lang}`);
+    assert.equal(blocked.voiceCall, undefined);
+    assert.ok(blocked.reply.length - 4 <= 160, `screen too long for ${lang}`);
+
     const res = handleUssd({
       sessionId: `voice-${lang}`,
       phoneNumber: REGISTERED.phone,
       text: `${key}*6`,
+      voiceEnrolled: [REGISTERED.id],
     });
     assert.ok(res.reply.startsWith("END "), `expected END for ${lang}`);
     assert.ok(res.voiceCall, `expected voiceCall for ${lang}`);

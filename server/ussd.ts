@@ -55,6 +55,7 @@ const S = {
     urgent: "Our fraud team will call you first.",
     normal: "A staff member will call you.",
     voiceCallStart: "Starting your LifeCheck voice call. Answer the call on screen now.",
+    voiceNotEnrolled: "No voiceprint enrolled for {first}. Please visit an agent or office to enrol your voice first.",
   },
   sn: {
     hello: "Mhoro {name}",
@@ -86,6 +87,7 @@ const S = {
     urgent: "Chikwata chinorwisa hutsotsi chichatanga kukufonera.",
     normal: "Mushandi achakufonera.",
     voiceCallStart: "Kutanga runhare rweLifeCheck. Pindura runhare pachiratidziro izvozvi.",
+    voiceNotEnrolled: "Izwi renyu harisati ranyoreswa, {first}. Shanyirai mumiriri kana hofisi kuti munyorese izwi renyu kutanga.",
   },
   nd: {
     hello: "Sawubona {name}",
@@ -117,6 +119,7 @@ const S = {
     urgent: "Iqembu elilwisa inkohliso lizakufonela kuqala.",
     normal: "Isisebenzi sizakufonela.",
     voiceCallStart: "Siqala ucingo lweLifeCheck. Phendula ucingo esikrinini khathesi.",
+    voiceNotEnrolled: "Ilizwi lakho alikabhaliswa, {first}. Vakashela i-ejenti kumbe ihhovisi ukuze ubhalise ilizwi lakho kuqala.",
   },
 } satisfies Record<Lang, Record<string, string>>;
 
@@ -172,6 +175,8 @@ export interface UssdInput {
   text: string;
   /** Last verification date per pensioner ID (from the web app in the demo). */
   known?: Record<string, string>;
+  /** Pensioner IDs with an enrolled voiceprint. */
+  voiceEnrolled?: string[];
   now?: Date;
 }
 
@@ -219,6 +224,10 @@ export function handleUssd(input: UssdInput): UssdResult {
       }
       case "main": {
         if (k === "6") {
+          const enrolled = (input.voiceEnrolled ?? []).includes(p!.id);
+          if (!enrolled) {
+            return end(tr(st.lang, "voiceNotEnrolled", { first: firstName(p!.name) }));
+          }
           return end(tr(st.lang, "voiceCallStart"), {
             voiceCall: { pensionerId: p!.id, pensionerName: p!.name, district: p!.district, lang: st.lang },
           });
