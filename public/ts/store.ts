@@ -26,6 +26,8 @@ const setError = (msg: string) => { if (msg !== lastError) { lastError = msg; li
 interface State {
   verifications: VerificationRecord[];
   faces: Record<string, number[]>;
+  voices?: Record<string, number[]>;
+  voiceSamples?: Record<string, string>;
   sms: SmsLog[];
   faceFailures?: Record<string, number>;
   ussd?: { bookings: UssdBooking[]; reports: UssdReport[]; sms: (UssdSms & { at: string })[] };
@@ -174,6 +176,30 @@ export function enrollFace(pensionerId: string, descriptor: ArrayLike<number>): 
   state.faces[pensionerId] = Array.from(descriptor);
   save();
   write({ op: "enrollFace", pensionerId, descriptor: state.faces[pensionerId] });
+}
+
+export function getVoice(pensionerId: string): number[] | null {
+  return state.voices?.[pensionerId] || null;
+}
+
+export function getVoiceSample(pensionerId: string): string | null {
+  return state.voiceSamples?.[pensionerId] || null;
+}
+
+export function enrollVoice(pensionerId: string, embedding: ArrayLike<number>, audioUrl?: string): void {
+  state.voices ||= {};
+  state.voices[pensionerId] = Array.from(embedding);
+  if (audioUrl) {
+    state.voiceSamples ||= {};
+    state.voiceSamples[pensionerId] = audioUrl;
+  }
+  save();
+}
+
+export function clearVoice(pensionerId: string): void {
+  if (state.voices && pensionerId in state.voices) delete state.voices[pensionerId];
+  if (state.voiceSamples && pensionerId in state.voiceSamples) delete state.voiceSamples[pensionerId];
+  save();
 }
 
 export function addVerification(rec: VerificationRecord): VerificationRecord {

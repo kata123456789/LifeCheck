@@ -1,10 +1,12 @@
 import type {
   AiMeta, AssistContext, ReportCategory, UssdResponse, Gps, IdCheckResponse, IdDocumentStatus, IdVerdict, Lang, Offline, RiskContext, RiskLevel, RiskResponse,
+  VoiceTurnMessage, VoiceTurnRecord,
 } from "../../shared/types.ts";
 import { AGENTS, PENSIONERS } from "./data.ts";
 import * as store from "./store.ts";
 import * as ai from "./ai.ts";
 import { isOffline } from "./ai.ts";
+import * as voice from "./voice.ts";
 import {
   loadModels, startCamera, stopCamera, runLiveness, euclidean, matchScore,
   MATCH_THRESHOLD, PROMPTS, CHALLENGE_ICONS, type PromptKind,
@@ -1296,7 +1298,9 @@ function viewUssd(): void {
         </label>
         <div class="row"><button class="btn btn-primary" id="ussd-dial">Dial ${USSD_CODE}</button></div>
         <p class="muted small">Use the keypad or your keyboard. For a question or report, type words in the box and press the green key.</p>
+        <div id="voice-enroll-box"></div>
       </section>
+      <section class="panel hidden" id="voice-call-panel"></section>
       <section class="panel">
         <h2 class="h3">SMS inbox</h2>
         <div id="ussd-inbox"></div>
@@ -1337,7 +1341,381 @@ function viewUssd(): void {
     if (r.booking) store.addUssdBooking(r.booking);
     if (r.report) store.addUssdReport(r.report);
     if (r.sms.length) renderInbox();
+    if (r.voiceCall) void startVoiceCall(r.voiceCall);
   };
+
+  const selectedPensioner = () => PENSIONERS.find((p) => p.phone === st.phone) ?? null;
+
+  const renderEnrollBox = () => {
+    const box = $opt("#voice-enroll-box");
+    if (!box) return;
+    const p = selectedPensioner();
+    if (!p) {
+      box.innerHTML = `<p class="muted small">Prototype voiceprint: select a registered pensioner number to cache a reference voice sample.</p>`;
+      return;
+    }
+    const enrolled = Boolean(store.getVoice(p.id));
+    const sampleUrl = store.getVoiceSample(p.id);
+    box.innerHTML = `
+      <div class="row" style="margin-top:0.75rem;justify-content:space-between;align-items:center">
+        <span class="small"><strong>Prototype voiceprint:</strong> ${enrolled ? `<span class="pill ok">Cached</span>` : `<span class="pill">Not enrolled</span>`}</span>
+        <div class="row">
+          <button type="button" class="btn btn-ghost small" id="voice-enroll-btn">${enrolled ? "Re-record sample" : "Record voice sample"}</button>
+          ${enrolled ? `<button type="button" class="btn btn-ghost small" id="voice-clear-btn">Clear</button>` : ""}
+        </div>
+      </div>
+      ${sampleUrl ? `<audio controls src="${sampleUrl}" style="width:100%;margin-top:0.5rem;height:36px"></audio>` : ""}
+      <p class="muted small" id="voice-enroll-status"></p>`;
+    $opt("#voice-enroll-btn")?.addEventListener("click", async () => {
+      const btn = $<HTMLButtonElement>("#voice-enroll-btn");
+      const status = $<HTMLElement>("#voice-enroll-status");
+      btn.disabled = true;
+      status.textContent = "Speak naturally for 4.5 seconds to record your voice sample...";
+      try {
+        const clip = await voice.recordEnrollmentClip(4500);
+        status.textContent = "Computing 512-d speaker voiceprint (WavLM x-vector)...";
+        const embedding = await voice.extractSpeakerEmbedding(clip.audioUrl);
+        store.enrollVoice(p.id, embedding, clip.audioUrl);
+        renderEnrollBox();
+        const nextStatus = $opt("#voice-enroll-status");
+        if (nextStatus) nextStatus.textContent = "Voiceprint cached (WavLM 512-d speaker x-vector).";
+      } catch (e) {
+        status.textContent = `Could not enroll voiceprint: ${e instanceof Error ? e.message : String(e)}`;
+        btn.disabled = false;
+      }
+    });
+    $opt("#voice-clear-btn")?.addEventListener("click", () => {
+      store.clearVoice(p.id);
+      renderEnrollBox();
+    });
+  };
+
+  let activeVad: { cancel: () => void } | null = null;
+  let activeStream: MediaStream | null = null;
+
+  const stopMedia = () => {
+    activeVad?.cancel();
+    activeVad = null;
+    if (activeStream) {
+      activeStream.getTracks().forEach((t) => t.stop());
+      activeStream = null;
+    }
+    if ("speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+    }
+  };
+
+  async function startVoiceCall(vc: NonNullable<UssdResponse["voiceCall"]>): Promise<void> {
+    stopMedia();
+    const panel = $opt("#voice-call-panel");
+    if (!panel) return;
+    panel.classList.remove("hidden");
+
+    const history: VoiceTurnMessage[] = [];
+    const turns: VoiceTurnRecord[] = [];
+    const turnEmbeddings: number[][] = [];
+    let callCancelled = false;
+
+    const renderCall = (opts: {
+      badge: string;
+      badgeClass?: string;
+      body: string;
+      controls?: string;
+      meter?: boolean;
+    }) => {
+      if (!$opt("#voice-call-panel") || callCancelled) return;
+      const logHtml = history.length
+        ? `<ul class="sms-list">${history.map((m) => `<li><p><strong>${m.role === "assistant" ? "LifeCheck" : esc(vc.pensionerName.split(" ")[0])}:</strong> ${esc(m.text)}</p>${m.latencyMs != null ? `<div class="muted small">Response delay: ${(m.latencyMs / 1000).toFixed(1)}s</div>` : ""}</li>`).join("")}</ul>`
+        : "";
+      const meterHtml = opts.meter
+        ? `<div style="height:6px;background:var(--surface-2);border-radius:999px;overflow:hidden;margin:0.5rem 0"><div id="vc-level" style="height:100%;width:4%;background:var(--accent);transition:width 60ms linear"></div></div>`
+        : "";
+      panel.innerHTML = `
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <h2 class="h3">Live voice check</h2>
+          <span class="pill ${opts.badgeClass || ""}">${esc(opts.badge)}</span>
+        </div>
+        <p class="muted small">${esc(vc.pensionerName)} (${esc(vc.lang.toUpperCase())})</p>
+        ${logHtml}
+        ${meterHtml}
+        <p class="small">${opts.body}</p>
+        ${opts.controls || ""}`;
+    };
+
+    const endBtnHtml = `<div class="row"><button type="button" class="btn btn-ghost" id="vc-end">End call</button></div>`;
+    const bindEnd = () => {
+      $opt("#vc-end")?.addEventListener("click", () => {
+        callCancelled = true;
+        stopMedia();
+        panel.classList.add("hidden");
+      });
+    };
+
+    // Wait for one click to answer the call and grant microphone access for the whole conversation.
+    renderCall({
+      badge: "Incoming call",
+      body: "Answer to start a hands-free voice conversation with LifeCheck. Speak naturally when it is your turn; the call listens and responds automatically.",
+      controls: `<div class="row">
+        <button type="button" class="btn btn-primary" id="vc-answer">Answer call</button>
+        <button type="button" class="btn btn-ghost" id="vc-end">Decline</button>
+      </div>`,
+    });
+    bindEnd();
+
+    await new Promise<void>((resolve) => {
+      $opt("#vc-answer")?.addEventListener("click", () => resolve(), { once: true });
+    });
+    if (callCancelled) return;
+
+    try {
+      activeStream = await voice.openMicStream();
+    } catch (e) {
+      renderCall({
+        badge: "Mic blocked",
+        badgeClass: "warn",
+        body: `Could not access microphone: ${e instanceof Error ? e.message : String(e)}`,
+        controls: `<div class="row"><a href="#/self" class="btn btn-primary">Try face life check</a><button type="button" class="btn btn-ghost" id="vc-end">Close</button></div>`,
+      });
+      bindEnd();
+      return;
+    }
+
+    renderCall({ badge: "Connecting", body: "Starting live call with LifeCheck...", controls: endBtnHtml });
+    bindEnd();
+
+    const startRes = await ai.voiceCheck({
+      mode: "start",
+      lang: vc.lang,
+      pensionerName: vc.pensionerName,
+      district: vc.district,
+      history: [],
+    });
+    if (callCancelled) return;
+    if (isOffline(startRes) || !startRes.question) {
+      stopMedia();
+      renderCall({ badge: "Offline", badgeClass: "warn", body: "Could not start the voice call.", controls: endBtnHtml });
+      bindEnd();
+      return;
+    }
+
+    let currentQuestion = startRes.question;
+    let totalWords = 0;
+    let totalSpokenMs = 0;
+    const retryPrompt: Record<Lang, string> = {
+      en: "I did not quite catch that. Could you please say that again?",
+      sn: "Handina kunzwa zvakanaka. Mungadzokororawo here?",
+      nd: "Angikuzwanga kuhle. Ungaphinda futhi na?",
+    };
+    const helpline = "0800 000 000";
+
+    for (let turnIdx = 0; turnIdx < 5; turnIdx++) {
+      if (callCancelled || !activeStream) return;
+      history.push({ role: "assistant", text: currentQuestion });
+      renderCall({ badge: "Speaking", body: "Listen to LifeCheck...", controls: endBtnHtml });
+      bindEnd();
+
+      await voice.speakPrompt(currentQuestion, vc.lang);
+      await voice.echoGuardPause(300);
+      if (callCancelled || !activeStream) return;
+
+      let vadRes: voice.VadTurnResult | null = null;
+      let answerText = "(no speech detected)";
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await voice.playListeningChime();
+        renderCall({
+          badge: "Listening",
+          body: attempt === 0 ? "Speak naturally — listening automatically..." : "Listening again — please speak clearly...",
+          meter: true,
+          controls: endBtnHtml,
+        });
+        bindEnd();
+
+        const speech = voice.startSpeechRecognition(vc.lang);
+        const vad = voice.listenWithVad(activeStream, {
+          onLevel: (lvl) => {
+            const bar = $opt<HTMLElement>("#vc-level");
+            if (bar) bar.style.width = `${Math.max(4, Math.round(lvl * 100))}%`;
+          },
+          onSpeechStart: () => {
+            const badge = panel.querySelector(".pill");
+            if (badge) badge.textContent = "Speaking detected";
+          },
+        });
+        activeVad = { cancel: () => { speech.stop(); vad.cancel(); } };
+        vadRes = await vad.result;
+        speech.stop();
+        activeVad = null;
+        if (callCancelled) return;
+
+        if (vadRes.spoke && vadRes.audioUrl) {
+          renderCall({ badge: "Processing", body: "Checking 512-d speaker voiceprint...", controls: endBtnHtml });
+          bindEnd();
+          const [speechRes, embRes] = await Promise.allSettled([
+            speech.result,
+            voice.extractSpeakerEmbedding(vadRes.audioUrl),
+          ]);
+          if (callCancelled) return;
+          if (speechRes.status === "fulfilled" && speechRes.value.transcript) {
+            answerText = speechRes.value.transcript;
+          }
+          if (embRes.status === "fulfilled") {
+            turnEmbeddings.push(embRes.value);
+          } else {
+            renderCall({
+              badge: "Voiceprint error",
+              badgeClass: "warn",
+              body: `Could not extract speaker voiceprint: ${embRes.reason instanceof Error ? embRes.reason.message : String(embRes.reason)}`,
+              controls: `<div class="row"><a href="#/self" class="btn btn-primary">Try face life check</a><button type="button" class="btn btn-ghost" id="vc-end">Close</button></div>`,
+            });
+            bindEnd();
+            stopMedia();
+            return;
+          }
+          break;
+        }
+
+        if (attempt === 0) {
+          renderCall({ badge: "Speaking", body: "Did not catch speech — repeating prompt...", controls: endBtnHtml });
+          bindEnd();
+          await voice.speakPrompt(retryPrompt[vc.lang], vc.lang);
+          await voice.echoGuardPause(300);
+          if (callCancelled || !activeStream) return;
+        }
+      }
+
+      const latencyMs = vadRes?.firstSpeechMs ?? 9500;
+      totalSpokenMs += vadRes?.spokenMs ?? 0;
+      totalWords += answerText === "(no speech detected)" ? 0 : answerText.trim().split(/\s+/).filter(Boolean).length;
+
+      history.push({ role: "user", text: answerText, latencyMs });
+      renderCall({ badge: "Evaluating", body: "Checking answer relevance with CAIMEx...", controls: endBtnHtml });
+      bindEnd();
+
+      const turnRes = await ai.voiceCheck({
+        mode: "turn",
+        lang: vc.lang,
+        pensionerName: vc.pensionerName,
+        district: vc.district,
+        history,
+        answer: answerText,
+        responseLatencyMs: latencyMs,
+        turnIndex: turnIdx,
+        totalWords,
+        totalSpokenMs,
+      });
+      if (callCancelled) return;
+      if (isOffline(turnRes)) {
+        stopMedia();
+        renderCall({ badge: "Offline", badgeClass: "warn", body: `Could not reach server: ${turnRes.error}`, controls: endBtnHtml });
+        bindEnd();
+        return;
+      }
+
+      if (turnRes.evaluation) {
+        turns.push({
+          question: currentQuestion,
+          answer: answerText,
+          responseLatencyMs: latencyMs,
+          ...turnRes.evaluation,
+        });
+      }
+      if (turnRes.question) currentQuestion = turnRes.question;
+      if (turnRes.done) break;
+    }
+
+    stopMedia();
+    if (callCancelled) return;
+
+    renderCall({ badge: "Scoring", body: "Computing voice match, timing, and relevance score..." });
+    const refVoice = store.getVoice(vc.pensionerId);
+    let similarity: number | null = null;
+    if (refVoice && turnEmbeddings.length > 0) {
+      const sims = turnEmbeddings
+        .map((e) => voice.cosineSimilarity(refVoice, e))
+        .filter((x): x is number => x !== null);
+      if (sims.length > 0) similarity = sims.reduce((a, b) => a + b, 0) / sims.length;
+    }
+
+    const score = await ai.voiceScore({
+      voiceSimilarity: similarity,
+      enrolled: Boolean(refVoice),
+      turns,
+    });
+    if (callCancelled) return;
+    if (isOffline(score)) {
+      renderCall({ badge: "Offline", badgeClass: "warn", body: `Scoring failed: ${score.error}` });
+      return;
+    }
+
+    const ref = store.newRef();
+    const first = vc.pensionerName.split(" ")[0];
+
+    if (score.passed) {
+      const now = new Date();
+      const validUntil = new Date(now.getTime() + 365 * 86400000).toISOString();
+      store.addVerification({
+        ref,
+        pensionerId: vc.pensionerId,
+        pensionerName: vc.pensionerName,
+        timestamp: now.toISOString(),
+        validUntil,
+        challenges: [],
+        simulated: false,
+        attempts: 1,
+        face: { verdict: "pass", label: `Voice match ${score.voiceScore}%`, score: score.voiceScore },
+        snapshot: null,
+        device: "USSD Voice Call",
+        channel: "voice",
+        risk: null,
+        review: { status: "auto_approved", by: "Voice + CAIMEx", at: now.toISOString() },
+      });
+      const smsRes = await ai.sms({
+        first_name: first,
+        verified_on: now.toISOString().slice(0, 10),
+        where: "Voice check (*384*55#)",
+        reference: ref,
+        next_due: validUntil.slice(0, 10),
+      }, vc.lang, "confirmed");
+      if (!isOffline(smsRes)) {
+        store.addUssdSms({ to: st.phone, text: smsRes.sms, ai: smsRes.ai });
+        renderInbox();
+      }
+      renderCall({
+        badge: "Passed",
+        badgeClass: "ok",
+        body: `${score.summary} Reference: ${ref}. Confirmation SMS sent.`,
+        controls: `
+          <p class="small">Voice match: <strong>${score.voiceScore}/100</strong> · Timing: <strong>${score.timingScore}/100</strong> · Relevance: <strong>${score.relevanceScore}/100</strong></p>
+          <div class="row"><button type="button" class="btn btn-ghost" id="vc-close">Done</button></div>`,
+      });
+      $opt("#vc-close")?.addEventListener("click", () => { panel.classList.add("hidden"); });
+      await voice.speakPrompt(`Thank you, ${first}. Your voice proof of life is confirmed, reference ${ref}. A confirmation SMS has been sent to your phone.`, vc.lang);
+    } else {
+      const failSmsMap: Record<Lang, string> = {
+        en: `LifeCheck: Dear ${first}, your voice check (${ref}) could not be confirmed. Your pension is NOT paused. Please complete a face check or visit an agent/office. Help: ${helpline}.`,
+        sn: `LifeCheck: ${first}, humbowo hwezwi (${ref}) hahuna kubuda. Penjeni yako HAINA kumiswa. Ita humbowo hwechiso kana kushanyira mumiriri. Rubatsiro: ${helpline}.`,
+        nd: `LifeCheck: ${first}, ubufakazi bezwi (${ref}) abuqinisekiswanga. Impesheni yakho AYIMISWANGA. Yenza ubufakazi bobuso kumbe uvakatshele i-ejenti. Uncedo: ${helpline}.`,
+      };
+      store.addUssdSms({ to: st.phone, text: failSmsMap[vc.lang], ai: { source: "template", promptVersion: "voice-1" } });
+      renderInbox();
+      renderCall({
+        badge: "Not passed",
+        badgeClass: "warn",
+        body: `${score.summary} Guidance SMS sent.`,
+        controls: `
+          <p class="small">Voice match: <strong>${score.voiceScore}/100</strong> · Timing: <strong>${score.timingScore}/100</strong> · Relevance: <strong>${score.relevanceScore}/100</strong></p>
+          ${score.flags.length ? `<p class="muted small">Flags: ${esc(score.flags.join(", "))}</p>` : ""}
+          <div class="row">
+            <a href="#/self" class="btn btn-primary">Try face life check</a>
+            <a href="#/agent" class="btn btn-ghost">Agent-assisted check</a>
+            <button type="button" class="btn btn-ghost" id="vc-close">Close</button>
+          </div>`,
+      });
+      $opt("#vc-close")?.addEventListener("click", () => { panel.classList.add("hidden"); });
+      await voice.speakPrompt(`Thank you, ${first}. We could not confirm your voice check today, and your pension is not paused. Please try the face life check or visit an agent. An SMS with details has been sent.`, vc.lang);
+    }
+  }
 
   const request = async () => {
     const req = { sessionId: st.sessionId, phoneNumber: st.phone, text: st.keys.join("*"), known: store.lastVerifiedMap() };
@@ -1392,10 +1770,11 @@ function viewUssd(): void {
   input.addEventListener("input", () => { if (st.phase === "idle") show(input.value || "Ready"); });
   $("#ussd-form").addEventListener("submit", (e) => { e.preventDefault(); send(); });
   $("#ussd-dial").addEventListener("click", () => { idle(); input.value = USSD_CODE; send(); });
-  select.addEventListener("change", () => { st.phone = select.value; idle(); renderInbox(); });
+  select.addEventListener("change", () => { st.phone = select.value; idle(); renderInbox(); renderEnrollBox(); });
 
   idle();
   renderInbox();
+  renderEnrollBox();
 }
 
 // ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 import type {
   AiLogResponse, AssistContext, AssistResponse, ChatMessage, HealthResponse, IdCheckResponse, Lang, Offline,
   PensionRecord, RiskContext, RiskResponse, SmsKind, SmsRequest, SmsResponse, UssdRequest, UssdResponse,
+  VoiceScoreRequest, VoiceScoreResponse, VoiceTranscribeRequest, VoiceTranscribeResponse, VoiceTurnRequest, VoiceTurnResponse,
 } from "../../shared/types.ts";
 import type { Pensioner } from "./types.ts";
 
@@ -38,6 +39,10 @@ export const sms = safe((facts: SmsRequest["facts"], lang: Lang, kind: SmsKind =
   call<SmsResponse>("POST", "/api/sms", { facts, lang, kind } satisfies SmsRequest));
 
 export const ussd = safe((req: UssdRequest) => call<UssdResponse>("POST", "/api/ussd", req, 45000));
+export const voiceCheck = safe((req: VoiceTurnRequest) => call<VoiceTurnResponse>("POST", "/api/voice-check", req, 45000));
+export const voiceScore = safe((req: VoiceScoreRequest) => call<VoiceScoreResponse>("POST", "/api/voice-score", req, 20000));
+export const voiceTranscribe = safe((req: VoiceTranscribeRequest) =>
+  call<VoiceTranscribeResponse>("POST", "/api/voice-transcribe", req, 35000));
 
 /** Resize an image file/canvas to a JPEG data URL (keeps uploads small on 3G). */
 export async function toJpeg(src: HTMLCanvasElement | Blob | string, maxW = 1280, quality = 0.85): Promise<string> {

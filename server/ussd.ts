@@ -27,7 +27,7 @@ export const MAX_SCREEN = 160;
 const S = {
   en: {
     hello: "Hello {name}",
-    menu: "1 My status\n2 Book a visit\n3 Is this agent real?\n4 Ask a question\n5 Report a problem",
+    menu: "1 My status\n2 Book a visit\n3 Is this agent real?\n4 Ask a question\n5 Report a problem\n6 Voice life check",
     back: "0 Back",
     retry: "Not valid. Try again.",
     notRegistered: "This number is not registered. Enter your ID or pension number:",
@@ -54,10 +54,11 @@ const S = {
     smsReport: "LifeCheck: Dear {first}, we received your report. Ref {ref}. Your pension is NOT paused. {next} Never share your PIN. Help: {helpline} (free).",
     urgent: "Our fraud team will call you first.",
     normal: "A staff member will call you.",
+    voiceCallStart: "Starting your LifeCheck voice call. Answer the call on screen now.",
   },
   sn: {
     hello: "Mhoro {name}",
-    menu: "1 Mamiriro angu\n2 Bhuka kushanyirwa\n3 Mumiriri ndewechokwadi?\n4 Bvunza mubvunzo\n5 Taura dambudziko",
+    menu: "1 Mamiriro angu\n2 Bhuka kushanyirwa\n3 Mumiriri ndewechokwadi?\n4 Bvunza mubvunzo\n5 Taura dambudziko\n6 Humbowo hwezwi",
     back: "0 Dzokera",
     retry: "Hazvina kunaka. Edzazve.",
     notRegistered: "Nhamba iyi haina kunyoreswa. Nyora ID kana nhamba yepenjeni:",
@@ -84,10 +85,11 @@ const S = {
     smsReport: "LifeCheck: {first}, tagamuchira chichemo chako. Ref {ref}. Penjeni yako HAINA kumiswa. {next} Usape PIN yako. Rubatsiro: {helpline} (mahara).",
     urgent: "Chikwata chinorwisa hutsotsi chichatanga kukufonera.",
     normal: "Mushandi achakufonera.",
+    voiceCallStart: "Kutanga runhare rweLifeCheck. Pindura runhare pachiratidziro izvozvi.",
   },
   nd: {
     hello: "Sawubona {name}",
-    menu: "1 Isimo sami\n2 Bhuka ukuvakatshelwa\n3 I-ejenti ngeyeqiniso?\n4 Buza umbuzo\n5 Bika inkinga",
+    menu: "1 Isimo sami\n2 Bhuka ukuvakatshelwa\n3 I-ejenti ngeyeqiniso?\n4 Buza umbuzo\n5 Bika inkinga\n6 Ubufakazi bezwi",
     back: "0 Buyela emuva",
     retry: "Akulunganga. Zama futhi.",
     notRegistered: "Inombolo le ayibhaliswanga. Bhala i-ID kumbe inombolo yempesheni:",
@@ -114,6 +116,7 @@ const S = {
     smsReport: "LifeCheck: {first}, sitholile umbiko wakho. Ref {ref}. Impesheni yakho AYIMISWANGA. {next} Ungapheni i-PIN yakho. Uncedo: {helpline} (mahala).",
     urgent: "Iqembu elilwisa inkohliso lizakufonela kuqala.",
     normal: "Isisebenzi sizakufonela.",
+    voiceCallStart: "Siqala ucingo lweLifeCheck. Phendula ucingo esikrinini khathesi.",
   },
 } satisfies Record<Lang, Record<string, string>>;
 
@@ -184,6 +187,8 @@ export interface UssdResult {
   ask?: { question: string };
   /** CAIMEx work: triage this report. */
   report?: { ref: string; text: string };
+  /** Option 6: start a live voice proof-of-life call. */
+  voiceCall?: { pensionerId: string; pensionerName: string; district: string; lang: Lang };
 }
 
 export function handleUssd(input: UssdInput): UssdResult {
@@ -213,6 +218,11 @@ export function handleUssd(input: UssdInput): UssdResult {
         break;
       }
       case "main": {
+        if (k === "6") {
+          return end(tr(st.lang, "voiceCallStart"), {
+            voiceCall: { pensionerId: p!.id, pensionerName: p!.name, district: p!.district, lang: st.lang },
+          });
+        }
         const next = MAIN_MENU[k];
         st = next ? go(next) : bad();
         break;

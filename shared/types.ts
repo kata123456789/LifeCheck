@@ -126,7 +126,7 @@ export interface IdCheckResponse extends IdComparison {
 // ---------------------------------------------------------------------------
 // POST /api/risk
 // ---------------------------------------------------------------------------
-export type Channel = "self" | "agent";
+export type Channel = "self" | "agent" | "voice";
 export type StatusCode = "valid" | "due" | "overdue" | "suspended";
 export type IdDocumentStatus = "match" | "mismatch" | "manual";
 
@@ -346,6 +346,94 @@ export interface UssdResponse {
   report?: UssdReport;
   /** True when wait=false skipped an SMS answer or report triage that is still to come. */
   pending?: boolean;
+  /** Set when option 6 (Voice life check) is chosen to start the live voice call. */
+  voiceCall?: {
+    pensionerId: string;
+    pensionerName: string;
+    district: string;
+    lang: Lang;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/voice-check (Live voice proof-of-life call for basic phones)
+// ---------------------------------------------------------------------------
+export type VoiceRelevance = "relevant" | "off_topic" | "absurd";
+
+export interface VoiceTurnMessage {
+  role: "assistant" | "user";
+  text: string;
+  latencyMs?: number;
+}
+
+export interface VoiceTurnEvaluation {
+  relevance: VoiceRelevance;
+  relevanceScore: number;
+  reason: string;
+}
+
+export interface VoiceTurnRequest {
+  mode: "start" | "turn";
+  lang: Lang;
+  pensionerName: string;
+  district: string;
+  history: VoiceTurnMessage[];
+  answer?: string;
+  responseLatencyMs?: number;
+  turnIndex?: number;
+  /** Cumulative spoken words collected so far across turns. */
+  totalWords?: number;
+  /** Cumulative spoken audio duration (ms) collected so far. */
+  totalSpokenMs?: number;
+}
+
+export interface VoiceTurnResponse {
+  question?: string;
+  done: boolean;
+  evaluation?: VoiceTurnEvaluation;
+  ai: AiMeta;
+}
+
+export interface VoiceTurnRecord {
+  question: string;
+  answer: string;
+  responseLatencyMs: number;
+  relevance: VoiceRelevance;
+  relevanceScore: number;
+  reason: string;
+}
+
+export interface VoiceScoreRequest {
+  voiceSimilarity: number | null;
+  enrolled: boolean;
+  turns: VoiceTurnRecord[];
+}
+
+export interface VoiceScoreResponse {
+  passed: boolean;
+  totalScore: number;
+  voiceScore: number;
+  timingScore: number;
+  relevanceScore: number;
+  flags: string[];
+  summary: string;
+  fallbackOptions: Array<"face_check" | "agent_check">;
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/voice-transcribe (Hugging Face Whisper STT + Speaker Embedding)
+// ---------------------------------------------------------------------------
+export interface VoiceTranscribeRequest {
+  /** Base64-encoded audio (e.g. data:audio/webm;base64,...) */
+  audio: string;
+  /** Skip STT during enrollment when only the speaker embedding is needed. */
+  skipStt?: boolean;
+}
+
+export interface VoiceTranscribeResponse {
+  transcript: string;
+  sttEngine: "hf_whisper" | "unavailable";
+  error?: string;
 }
 
 // ---------------------------------------------------------------------------

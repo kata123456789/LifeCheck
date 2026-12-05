@@ -12,6 +12,7 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as caimex from "./server/caimex.ts";
+import * as hf from "./server/hf.ts";
 import * as P from "./server/prompts.ts";
 import * as L from "./server/logic.ts";
 import * as U from "./server/ussd.ts";
@@ -21,6 +22,7 @@ import { toJavaScript } from "./server/transpile.ts";
 import type {
   AgentLoginResponse, AiLogResponse, AiMeta, AiRisk, AssistRequest, AssistResponse, HealthResponse, IdCheckRequest, IdCheckResponse,
   IdExtract, Lang, Loose, RiskContext, RiskResponse, SmsFacts, SmsRequest, SmsResponse, StateResponse, UssdRequest, UssdResponse,
+  VoiceRelevance, VoiceScoreRequest, VoiceScoreResponse, VoiceTranscribeRequest, VoiceTranscribeResponse, VoiceTurnRequest, VoiceTurnResponse,
 } from "./shared/types.ts";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -264,6 +266,7 @@ const api: Record<string, Handler> = {
     const out: UssdResponse = { reply: r.reply, sms: [] };
     if (r.sms) out.sms.push({ to: phone, text: r.sms, ai: aiMeta("template") });
     if (r.booking) out.booking = r.booking;
+    if (r.voiceCall) out.voiceCall = r.voiceCall;
     if ((r.ask || r.report) && body.wait === false) return { ...out, pending: true };
     if (r.ask && r.pensioner) out.sms.push(await U.answerByUssd(r.ask.question, r.lang, r.pensioner, phone, known));
     if (r.report && r.pensioner) {
@@ -272,6 +275,110 @@ const api: Record<string, Handler> = {
       out.sms.push(t.sms);
     }
     return out;
+  },
+
+  // 6. Live voice proof-of-life call (CAIMEx conversation + relevance check).
+  async "POST /api/voice-check"(raw): Promise<VoiceTurnResponse> {
+    const body = raw as Loose<VoiceTurnRequest>;
+    const lang = pickLang(body.lang);
+    const firstName = String(body.pensionerName || "Pensioner").trim().split(/\s+/)[0].slice(0, 30) || "Pensioner";
+    const district = String(body.district || "Harare").slice(0, 40);
+    const mode = body.mode === "turn" ? "turn" : "start";
+
+    if (mode === "start") {
+      const topic = P.pickVoiceTopic();
+      try {
+        const r = await caimex.chatJson<{ question: string }>({
+          task: `voice-start-${lang}`,
+          models: caimex.config.textModels,
+          messages: [{ role: "system", content: P.voiceStartSystem(lang, { firstName, district, topic }) }, { role: "user", content: "Start the voice call." }],
+          validate: L.validateVoiceStart,
+          maxTokens: 200,
+        });
+        return { question: r.data.question.trim(), done: false, ai: aiMeta("caimex", { model: r.model, latencyMs: r.latencyMs }) };
+      } catch (e) {
+        caimex.logEvent({ task: `voice-start-${lang}`, outcome: "fallback", note: caimex.errorMessage(e) });
+        return { question: L.voiceStartFallback(lang, firstName), done: false, ai: aiMeta("fallback", { error: caimex.errorMessage(e) }) };
+      }
+    }
+
+    const history = Array.isArray(body.history) ? body.history : [];
+    const lastQuestion = [...history].reverse().find((m) => m && m.role === "assistant")?.text || L.voiceStartFallback(lang, firstName);
+    const answer = String(body.answer || "").slice(0, 400);
+    const latencyMs = Number.isFinite(Number(body.responseLatencyMs)) ? Number(body.responseLatencyMs) : 0;
+    const turnIndex = Number.isFinite(Number(body.turnIndex)) ? Math.max(0, Number(body.turnIndex)) : 0;
+    const totalWords = Number.isFinite(Number(body.totalWords)) ? Math.max(0, Number(body.totalWords)) : answer.trim().split(/\s+/).filter(Boolean).length;
+    const totalSpokenMs = Number.isFinite(Number(body.totalSpokenMs)) ? Math.max(0, Number(body.totalSpokenMs)) : 0;
+    const nextTopic = P.pickVoiceTopic();
+
+    try {
+      const r = await caimex.chatJson<{ relevance: "relevant" | "off_topic" | "absurd"; relevance_score: number; reason: string; done: boolean; question: string }>({
+        task: `voice-turn-${lang}`,
+        models: caimex.config.textModels,
+        messages: [
+          {
+            role: "system",
+            content: P.voiceTurnSystem(lang, {
+              firstName,
+              district,
+              turnIndex,
+              maxTurns: L.VOICE_MAX_TURNS,
+              totalWords,
+              totalSpokenMs,
+              nextTopic,
+            }),
+          },
+          { role: "user", content: P.voiceTurnUser(String(lastQuestion).slice(0, 300), answer, latencyMs) },
+        ],
+        validate: L.validateVoiceTurn,
+        maxTokens: 340,
+      });
+      const done = turnIndex + 1 >= L.VOICE_MAX_TURNS ? true : turnIndex === 0 ? false : Boolean(r.data.done);
+      return {
+        question: r.data.question.trim(),
+        done,
+        evaluation: {
+          relevance: r.data.relevance,
+          relevanceScore: Math.round(r.data.relevance_score),
+          reason: r.data.reason.trim(),
+        },
+        ai: aiMeta("caimex", { model: r.model, latencyMs: r.latencyMs }),
+      };
+    } catch (e) {
+      caimex.logEvent({ task: `voice-turn-${lang}`, outcome: "fallback", note: caimex.errorMessage(e) });
+      const fb = L.voiceTurnFallback(lang, firstName, answer, turnIndex, totalWords, totalSpokenMs);
+      return { ...fb, ai: aiMeta("fallback", { error: caimex.errorMessage(e) }) };
+    }
+  },
+
+  // 7. Strict deterministic voice proof-of-life scoring.
+  async "POST /api/voice-score"(raw): Promise<VoiceScoreResponse> {
+    const body = raw as Loose<VoiceScoreRequest>;
+    const turns = Array.isArray(body.turns)
+      ? body.turns.slice(0, 10).map((t) => ({
+          question: String(t?.question || "").slice(0, 300),
+          answer: String(t?.answer || "").slice(0, 400),
+          responseLatencyMs: Number.isFinite(Number(t?.responseLatencyMs)) ? Number(t.responseLatencyMs) : 0,
+          relevance: ((L.VOICE_RELEVANCE_VALUES as readonly string[]).includes(String(t?.relevance)) ? t?.relevance : "off_topic") as VoiceRelevance,
+          relevanceScore: Number.isFinite(Number(t?.relevanceScore)) ? Number(t.relevanceScore) : 0,
+          reason: String(t?.reason || "").slice(0, 450),
+        }))
+      : [];
+    return L.evaluateVoiceCheck({
+      voiceSimilarity: typeof body.voiceSimilarity === "number" && Number.isFinite(body.voiceSimilarity) ? body.voiceSimilarity : null,
+      enrolled: Boolean(body.enrolled),
+      turns,
+    });
+  },
+
+  // 8. Hugging Face Whisper STT for voice proof-of-life.
+  async "POST /api/voice-transcribe"(raw): Promise<VoiceTranscribeResponse> {
+    const body = raw as Loose<VoiceTranscribeRequest>;
+    const audio = String(body.audio || "");
+    if (!audio.startsWith("data:audio/")) {
+      throw new HttpError(400, "audio must be a base64 audio data URL");
+    }
+    return await hf.transcribeAudio(audio);
   },
 };
 

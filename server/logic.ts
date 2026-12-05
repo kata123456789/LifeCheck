@@ -1,8 +1,9 @@
 // Deterministic logic around the AI calls: validation, comparison, risk rules,
 // guardrails and fallbacks. Pure functions — covered by test/logic.test.ts.
 import type {
-  AiRisk, ChatMessage, IdComparison, IdExtract, IdFieldCheck, IdVerdict, Loose, MergedRisk, PensionRecord,
+  AiRisk, ChatMessage, IdComparison, IdExtract, IdFieldCheck, IdVerdict, Lang, Loose, MergedRisk, PensionRecord,
   RiskContext, RiskLevel, RiskReason, RiskSignals, RulesRisk, SmsFacts, SmsKind, ReportCategory, ReportTriage, ReportUrgency,
+  VoiceRelevance, VoiceScoreRequest, VoiceScoreResponse, VoiceTurnEvaluation,
 } from "../shared/types.ts";
 import type { Validator } from "./caimex.ts";
 import { NSSA_PHONE, placesNamedIn } from "../shared/places.ts";
@@ -333,3 +334,179 @@ export function triageRules(text: string): ReportTriage {
 /** Fraud and scam reports are urgent. Decided here, in code, never by the model. */
 export const reportUrgency = (c: ReportCategory): ReportUrgency =>
   c === "someone_else_collecting" || c === "asked_for_pin" || c === "fake_agent" ? "urgent" : "normal";
+
+// ---------------------------------------------------------------------------
+// 6. Voice proof-of-life validation & strict deterministic scoring
+// ---------------------------------------------------------------------------
+export const VOICE_RELEVANCE_VALUES = ["relevant", "off_topic", "absurd"] as const satisfies readonly VoiceRelevance[];
+export const VOICE_SIMILARITY_THRESHOLD = 0.62;
+export const VOICE_MAX_LATENCY_MS = 8000;
+export const VOICE_PASS_SCORE = 75;
+export const VOICE_MAX_TURNS = 5;
+
+export const validateVoiceStart: Validator = (o) => {
+  const e: string[] = [];
+  if (!isStr(o.question) || !o.question.trim()) e.push("question must be a non-empty string");
+  return e;
+};
+
+export const validateVoiceTurn: Validator = (o) => {
+  const e: string[] = [];
+  if (!oneOf(o.relevance, VOICE_RELEVANCE_VALUES)) e.push(`relevance must be one of ${VOICE_RELEVANCE_VALUES.join("|")}`);
+  if (typeof o.relevance_score !== "number" || !Number.isFinite(o.relevance_score) || o.relevance_score < 0 || o.relevance_score > 100) {
+    e.push("relevance_score must be a number 0..100");
+  }
+  if (!isStr(o.reason) || !o.reason.trim()) e.push("reason must be a non-empty string");
+  if (typeof o.done !== "boolean") e.push("done must be a boolean");
+  if (!isStr(o.question) || !o.question.trim()) e.push("question must be a non-empty string");
+  return e;
+};
+
+const VOICE_FALLBACK_QUESTIONS: Record<Lang, string[]> = {
+  en: [
+    "Hello {first}, this is LifeCheck. Could you tell me in a sentence how your morning has been so far?",
+    "Thank you. What did you have or plan to have for your meal today?",
+    "Could you tell me a little bit about what the weather or neighbourhood looks like around you right now?",
+    "Thank you, {first}. I have enough to finish checking your voice now.",
+  ],
+  sn: [
+    "Mhoro {first}, iri ndiLifeCheck. Mungandiudzawo mumutsara wakazara kuti mangwanani enyu afamba sei nhasi?",
+    "Tatenda. Chii chamakadya kana chamuri kuronga kudya nhasi?",
+    "Mungandiudzawo zvishoma kuti kunze kwakamira sei kwamuri izvozvi?",
+    "Tatenda, {first}. Ndawana zvinokwana kuti ndipedzise kuongorora izwi renyu.",
+  ],
+  nd: [
+    "Sawubona {first}, yiLifeCheck le. Ungangitshela ngomutsho ogcweleyo ukuthi ekuseni kwakho kuhambe njani namuhla?",
+    "Siyabonga. Udleni kumbe uhlela ukudlani namuhla?",
+    "Ungangitshela kancane ukuthi umkhathi unjani lapho okhona khathesi?",
+    "Siyabonga, {first}. Sengithole okwaneleyo ukuthi ngiqede ukuhlola ilizwi lakho.",
+  ],
+};
+
+export function voiceStartFallback(lang: Lang, firstName: string): string {
+  return VOICE_FALLBACK_QUESTIONS[lang][0].replace("{first}", firstName);
+}
+
+export function voiceTurnFallback(
+  lang: Lang,
+  firstName: string,
+  answer: string,
+  turnIndex: number,
+  totalWords: number,
+  totalSpokenMs: number,
+): { evaluation: VoiceTurnEvaluation; question: string; done: boolean } {
+  const trimmed = answer.trim();
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  let relevance: VoiceRelevance = "relevant";
+  let relevanceScore = 80;
+  let reason = "Fallback check: spoken response recorded.";
+  if (words.length === 0 || trimmed.length < 2 || trimmed === "(no speech detected)") {
+    relevance = "absurd";
+    relevanceScore = 10;
+    reason = "No intelligible spoken response was captured for this question, so relevance could not be verified.";
+  } else if (/(ignore previous|system prompt|http|www\.|pin is)/i.test(trimmed)) {
+    relevance = "absurd";
+    relevanceScore = 10;
+    reason = "The response contained suspicious or scripted instructions rather than a natural reply to the question.";
+  } else if (words.length <= 2) {
+    relevanceScore = 65;
+    reason = "The reply was very brief (one or two words), so more conversational speech is helpful.";
+  }
+  const hasEnough = turnIndex + 1 >= 2 && (totalWords >= 12 || totalSpokenMs >= 6000);
+  const done = hasEnough || turnIndex + 1 >= VOICE_MAX_TURNS;
+  const qList = VOICE_FALLBACK_QUESTIONS[lang];
+  const qTemplate = done ? qList[qList.length - 1] : qList[Math.min(turnIndex + 1, qList.length - 2)];
+  return {
+    evaluation: { relevance, relevanceScore, reason },
+    question: qTemplate.replace("{first}", firstName),
+    done,
+  };
+}
+
+/** Strict deterministic scoring combining voice similarity, response latency, and LLM relevance. */
+export function evaluateVoiceCheck(req: VoiceScoreRequest): VoiceScoreResponse {
+  const flags: string[] = [];
+
+  // 1. Voice similarity (45%)
+  let voiceScore = 0;
+  if (!req.enrolled || req.voiceSimilarity == null || !Number.isFinite(req.voiceSimilarity)) {
+    flags.push("no_enrolled_voice");
+  } else {
+    const sim = Math.max(0, Math.min(1, req.voiceSimilarity));
+    voiceScore = Math.round(sim * 100);
+    if (sim < VOICE_SIMILARITY_THRESHOLD) {
+      flags.push("voice_mismatch");
+    }
+  }
+
+  // 2. Response timing (25%) — detects slow external TTS / voice-cloning generation
+  let timingScore = 0;
+  if (req.turns.length > 0) {
+    const turnScores = req.turns.map((t) => {
+      const ms = Math.max(0, t.responseLatencyMs);
+      if (ms <= 4500) return 100;
+      if (ms <= VOICE_MAX_LATENCY_MS) {
+        return Math.round(90 - ((ms - 4500) / (VOICE_MAX_LATENCY_MS - 4500)) * 50);
+      }
+      return 0;
+    });
+    timingScore = Math.round(turnScores.reduce((a, b) => a + b, 0) / turnScores.length);
+    if (req.turns.some((t) => t.responseLatencyMs > VOICE_MAX_LATENCY_MS)) {
+      flags.push("slow_response");
+    }
+  } else {
+    flags.push("incomplete_call");
+  }
+
+  // 3. Conversational relevance (30%) — catches pre-recorded or absurd audio
+  let relevanceScore = 0;
+  if (req.turns.length > 0) {
+    const avgRel = req.turns.reduce((a, t) => a + Math.max(0, Math.min(100, t.relevanceScore)), 0) / req.turns.length;
+    relevanceScore = Math.round(avgRel);
+    if (req.turns.some((t) => t.relevance === "absurd")) {
+      flags.push("absurd_answer");
+      relevanceScore = Math.min(relevanceScore, 15);
+    } else if (req.turns.some((t) => t.relevance === "off_topic")) {
+      flags.push("off_topic_answer");
+      relevanceScore = Math.min(relevanceScore, 45);
+    }
+  }
+
+  const totalScore = Math.round(voiceScore * 0.45 + timingScore * 0.25 + relevanceScore * 0.3);
+  const hardFail = flags.some((f) =>
+    ["no_enrolled_voice", "voice_mismatch", "slow_response", "absurd_answer", "off_topic_answer", "incomplete_call"].includes(f),
+  );
+  const passed = req.enrolled && req.turns.length >= 2 && totalScore >= VOICE_PASS_SCORE && !hardFail;
+
+  let summary: string;
+  if (passed) {
+    summary = `Voice proof of life passed (${totalScore}/100). Voice match, natural timing, and conversational answers all met the required thresholds.`;
+  } else {
+    const lowRelReasons = req.turns
+      .filter((t) => t.relevance !== "relevant" || t.relevanceScore < 75)
+      .map((t) => t.reason)
+      .filter(Boolean);
+    const detail = lowRelReasons.length ? ` Relevance review: ${lowRelReasons.join(" ")}` : "";
+    summary = `Voice proof of life did not pass (${totalScore}/100).${detail} Your pension is not paused—please use the face life check or an agent-assisted check.`;
+  }
+
+  return {
+    passed,
+    totalScore,
+    voiceScore,
+    timingScore,
+    relevanceScore,
+    flags,
+    summary,
+    fallbackOptions: passed ? [] : ["face_check", "agent_check"],
+  };
+}
+
+export function voiceFailSms(lang: Lang, firstName: string, ref: string): string {
+  const map: Record<Lang, string> = {
+    en: `LifeCheck: Dear ${firstName}, your voice check (${ref}) could not be confirmed. Your pension is NOT paused. Please complete a face check or visit an agent/office. Help: 0800 000 000.`,
+    sn: `LifeCheck: ${firstName}, humbowo hwezwi (${ref}) hahuna kubuda. Penjeni yako HAINA kumiswa. Ita humbowo hwechiso kana kushanyira mumiriri. Rubatsiro: 0800 000 000.`,
+    nd: `LifeCheck: ${firstName}, ubufakazi bezwi (${ref}) abuqinisekiswanga. Impesheni yakho AYIMISWANGA. Yenza ubufakazi bobuso kumbe uvakatshele i-ejenti. Uncedo: 0800 000 000.`,
+  };
+  return map[lang];
+}
