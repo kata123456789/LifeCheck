@@ -3,11 +3,19 @@
 // leave the device. Falls back to a simulated run if the models can't load
 // (e.g. offline venue Wi-Fi), so the demo never dead-ends.
 
+import type { Lang } from "../../shared/types.ts";
+import type { FaceWithExpressions } from "./globals.d.ts";
+import type { Challenge, LivenessMetrics, LivenessResult } from "./types.ts";
+
 const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/model/";
 
 // Prompts in English, Shona and Ndebele. NOTE: have a native speaker check the
 // Shona/Ndebele strings before a public demo.
-export const PROMPTS = {
+export type PromptKey = Challenge | "hold" | "noface" | "multi" | "closer" | "loading" | "done";
+/** What a prompt is showing: a challenge, or a status (warning, hold still, done). */
+export type PromptKind = Challenge | "warn" | "hold" | "done";
+
+export const PROMPTS: Record<Lang, Record<PromptKey, string>> = {
   en: {
     center: "Look straight at the camera",
     blink: "Close your eyes, then open them",
@@ -49,17 +57,17 @@ export const PROMPTS = {
   },
 };
 
-// Lucide icon names (rendered via icons.js).
-export const CHALLENGE_ICONS = { blink: "eye", left: "arrow-left", right: "arrow-right", smile: "smile", center: "scan-face" };
+// Lucide icon names (rendered via icons.ts).
+export const CHALLENGE_ICONS: Record<Challenge, string> = { blink: "eye", left: "arrow-left", right: "arrow-right", smile: "smile", center: "scan-face" };
 
-let modelsReady = null; // Promise<boolean>
+let modelsReady: Promise<boolean> | null = null;
 
-export function loadModels() {
+export function loadModels(): Promise<boolean> {
   if (modelsReady) return modelsReady;
   modelsReady = (async () => {
-    if (typeof window.faceapi === "undefined") return false;
+    const f = window.faceapi;
+    if (!f) return false;
     try {
-      const f = window.faceapi;
       await Promise.all([
         f.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
         f.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
@@ -75,7 +83,7 @@ export function loadModels() {
   return modelsReady;
 }
 
-export async function startCamera(video, facingMode = "user") {
+export async function startCamera(video: HTMLVideoElement, facingMode: "user" | "environment" = "user"): Promise<MediaStream> {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera not supported in this browser (needs HTTPS or localhost).");
   const stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode, width: { ideal: 640 }, height: { ideal: 480 } },
@@ -84,33 +92,34 @@ export async function startCamera(video, facingMode = "user") {
   video.srcObject = stream;
   video.classList.toggle("mirrored", facingMode === "user");
   await video.play();
-  await new Promise((r) => (video.readyState >= 2 ? r() : (video.onloadeddata = r)));
+  await new Promise<void>((r) => (video.readyState >= 2 ? r() : (video.onloadeddata = () => r())));
   return stream;
 }
 
-export function stopCamera(video) {
-  const s = video?.srcObject;
+export function stopCamera(video: HTMLVideoElement | null | undefined): void {
+  const s = video?.srcObject as MediaStream | null | undefined;
   if (s) s.getTracks().forEach((t) => t.stop());
   if (video) video.srcObject = null;
 }
 
-export function snapshot(video, width = 320) {
+export function snapshot(video: HTMLVideoElement, width = 320): string {
   const c = document.createElement("canvas");
   const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
   c.width = width;
   c.height = Math.round((vh / vw) * width);
-  const ctx = c.getContext("2d");
+  const ctx = c.getContext("2d")!;
   if (video.classList.contains("mirrored")) { ctx.translate(c.width, 0); ctx.scale(-1, 1); }
   ctx.drawImage(video, 0, 0, c.width, c.height);
   return c.toDataURL("image/jpeg", 0.75);
 }
 
 // ---- geometry helpers -------------------------------------------------------
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-function eyeAR(pts) {
+type Pt = { x: number; y: number };
+const dist = (a: Pt, b: Pt) => Math.hypot(a.x - b.x, a.y - b.y);
+function eyeAR(pts: Pt[]): number {
   return (dist(pts[1], pts[5]) + dist(pts[2], pts[4])) / (2 * dist(pts[0], pts[3]));
 }
-function features(det) {
+function features(det: FaceWithExpressions) {
   const p = det.landmarks.positions;
   const ear = (eyeAR(p.slice(36, 42)) + eyeAR(p.slice(42, 48))) / 2;
   // Yaw proxy in raw (unmirrored) image coords: 0.5 = facing camera.
@@ -120,14 +129,14 @@ function features(det) {
   return { ear, yaw, happy, box: det.detection.box, score: det.detection.score };
 }
 
-export function euclidean(a, b) {
+export function euclidean(a: ArrayLike<number>, b: ArrayLike<number>): number {
   let s = 0;
   for (let i = 0; i < a.length; i++) s += (a[i] - b[i]) ** 2;
   return Math.sqrt(s);
 }
 
-function pickChallenges() {
-  const pool = ["blink", "left", "right", "smile"];
+function pickChallenges(): Challenge[] {
+  const pool: Challenge[] = ["blink", "left", "right", "smile"];
   for (let i = pool.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [pool[i], pool[j]] = [pool[j], pool[i]];
@@ -135,14 +144,21 @@ function pickChallenges() {
   return [...pool.slice(0, 2), "center"]; // 2 random actions + final still capture
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/**
- * Runs a randomized challenge–response liveness check.
- * opts: { video, canvas, lang, onPrompt(text, key), onStep(index, list), simulate, timeoutMs }
- * resolves: { ok, reason, challenges, descriptor, snapshot, simulated, metrics }
- */
-export async function runLiveness(opts) {
+export interface LivenessOptions {
+  video: HTMLVideoElement;
+  canvas?: HTMLCanvasElement | null;
+  lang: Lang;
+  simulate?: boolean;
+  timeoutMs?: number;
+  signal?: { aborted: boolean };
+  onPrompt?: (text: string, kind: PromptKind) => void;
+  onStep?: (index: number, list: Challenge[]) => void;
+}
+
+/** Runs a randomized challenge–response liveness check. */
+export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult> {
   const { video, canvas, onPrompt = () => {}, onStep = () => {}, timeoutMs = 15000 } = opts;
   const t = PROMPTS[opts.lang] || PROMPTS.en;
   const challenges = pickChallenges();
@@ -166,15 +182,15 @@ export async function runLiveness(opts) {
   }
 
   // -------- Real path --------
-  const f = window.faceapi;
+  const f = window.faceapi!; // loadModels() succeeded, so the library is present
   const optsDet = new f.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
   const ctx = canvas?.getContext("2d");
-  let firstDescriptor = null;
-  let openEar = null; // running baseline of open-eye EAR
-  const metrics = { frames: 0, blinkMinEar: null, maxYawLeft: 0.5, maxYawRight: 0.5, maxHappy: 0 };
+  let firstDescriptor: Float32Array | null = null;
+  let openEar: number | null = null; // running baseline of open-eye EAR
+  const metrics: Required<Pick<LivenessMetrics, "frames" | "blinkMinEar" | "maxYawLeft" | "maxYawRight" | "maxHappy">> & LivenessMetrics = { frames: 0, blinkMinEar: null, maxYawLeft: 0.5, maxYawRight: 0.5, maxHappy: 0 };
 
-  const draw = (det) => {
-    if (!ctx) return;
+  const draw = (det: FaceWithExpressions | null) => {
+    if (!ctx || !canvas) return;
     canvas.width = video.videoWidth; canvas.height = video.videoHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (!det) return;
@@ -190,7 +206,7 @@ export async function runLiveness(opts) {
     onPrompt(t[ch], ch);
     const started = performance.now();
     let phase = 0;       // blink: 0 = waiting for close, 1 = waiting for reopen
-    let holdSince = null; // for center / smile / turns: must hold briefly
+    let holdSince: number | null = null; // for center / smile / turns: must hold briefly
     let done = false;
 
     while (!done) {
@@ -221,7 +237,7 @@ export async function runLiveness(opts) {
       metrics.maxHappy = Math.max(metrics.maxHappy, ft.happy);
 
       const now = performance.now();
-      const held = (cond, ms) => {
+      const held = (cond: boolean, ms: number) => {
         if (!cond) { holdSince = null; return false; }
         holdSince ??= now;
         return now - holdSince >= ms;
@@ -229,7 +245,7 @@ export async function runLiveness(opts) {
 
       switch (ch) {
         case "blink": {
-          if (openEar == null) break;
+          if (openEar == null) break; // no open-eye baseline yet
           if (phase === 0 && ft.ear < Math.min(0.2, openEar * 0.72)) { phase = 1; metrics.blinkMinEar = ft.ear; }
           else if (phase === 1 && ft.ear > openEar * 0.85) done = true;
           break;
@@ -263,7 +279,7 @@ export async function runLiveness(opts) {
 }
 
 // Map descriptor distance to a friendly 0–100 similarity. 0.5 is our match threshold.
-export function matchScore(d) {
+export function matchScore(d: number): number {
   return Math.max(0, Math.min(100, Math.round((1 - d / 1.0) * 100)));
 }
 export const MATCH_THRESHOLD = 0.5;

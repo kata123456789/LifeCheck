@@ -72,18 +72,18 @@ The main constraints it identified were **NSSA buy-in** and **low smartphone use
 
 ## 4. What it does
 
-### 4.1 Pensioner self-service flow **[Code]** `public/js/app.js`
+### 4.1 Pensioner self-service flow **[Code]** `public/ts/app.ts`
 
-1. **Find the record.** The pensioner enters a National ID or pension number (`store.js` → `findPensioner`).
+1. **Find the record.** The pensioner enters a National ID or pension number (`store.ts` → `findPensioner`).
 2. **Confirm "Is this you?"** and see their **status**:
    - *up to date*
    - *due*
    - *overdue*: inside the 60-day grace period
    - *payments suspended*
 
-   A proof of life is valid for **365 days**, followed by a **60-day grace period** (`public/js/data.js`: `VALID_DAYS`, `GRACE_DAYS`; `store.js` → `statusOf`).
+   A proof of life is valid for **365 days**, followed by a **60-day grace period** (`public/ts/data.ts`: `VALID_DAYS`, `GRACE_DAYS`; `store.ts` → `statusOf`).
 3. **Give consent.** The pensioner explicitly agrees before the camera turns on.
-4. **Do the live selfie** (`public/js/liveness.js`):
+4. **Do the live selfie** (`public/ts/liveness.ts`):
    - The app picks **two random challenges** from blink, turn left, turn right and smile, then asks the pensioner to look straight at the camera.
    - Prompts are shown and **spoken aloud** in English, Shona or Ndebele.
    - A **blink** is detected from the eye aspect ratio falling below a running baseline. **Head turns** are detected from the nose position between the edges of the face. A **smile** is detected from the face-api "happy" expression score (above 0.75), which must be held briefly.
@@ -93,17 +93,17 @@ The main constraints it identified were **NSSA buy-in** and **low smartphone use
 6. **Receive an SMS confirmation** in the pensioner's language, written by CAIMEx and checked by code (see §5.4).
 7. **Ask the help assistant** at any time, in any of the three languages (see §5.3).
 
-### 4.2 Agent-assisted flow **[Code]** `public/js/app.js`, `server.js`
+### 4.2 Agent-assisted flow **[Code]** `public/ts/app.ts`, `server.ts`
 
-1. **The agent logs in.** The demo agents are in `public/js/data.js`: a Harare teller, a Bulawayo teller and a Mutare rural field agent.
+1. **The agent logs in.** The demo agents are in `public/ts/data.ts`: a Harare teller, a Bulawayo teller and a Mutare rural field agent.
 2. **The agent searches** for the pensioner.
 3. **AI reads the ID card.** The ID photo goes to `POST /api/id-check`, where the CAIMEx vision model extracts the fields and **code** compares them with the record (see §5.1).
 4. **The live face check** runs, as in self-service.
 5. **Context is attached automatically:** agent ID, **device GPS** (falling back to the branch location if GPS is unavailable) and a timestamp.
 6. **AI risk review.** `POST /api/risk` (see §5.2).
-7. **Submit.** Low-risk checks are recorded and the SMS is sent. Medium- and high-risk checks go to the **human review queue** (`store.js` → `pendingReviews`). The pensioner's SMS then says the proof was *received and is being checked*, and that **their pension is not paused** while it is checked.
+7. **Submit.** Low-risk checks are recorded and the SMS is sent. Medium- and high-risk checks go to the **human review queue** (`store.ts` → `pendingReviews`). The pensioner's SMS then says the proof was *received and is being checked*, and that **their pension is not paused** while it is checked.
 
-### 4.3 Transparency features **[Code]** `server.js`
+### 4.3 Transparency features **[Code]** `server.ts`
 
 - **`GET /api/health`** reports whether CAIMEx is configured and reachable, which model chains are in use, and the prompt version.
 - **`GET /api/ai-log`** returns the record of CAIMEx calls: task, model, latency and outcome, with **no payloads**. The agent dashboard shows it under **CAIMEx activity**.
@@ -114,9 +114,9 @@ The main constraints it identified were **NSSA buy-in** and **low smartphone use
 
 CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:2052/v1`) **[Hackathon]**. The hackathon's tertiary judging criteria give **CAIMEx integration and prompt design the most weight (25%)**. The other criteria are real-world usefulness (20%), technical execution and reliability (20%), frontend (15%), safety (10%) and presentation (10%) **[Hackathon]**.
 
-**The core design rule** is that **the model extracts or explains, and deterministic code decides** **[Code]** `server/prompts.js`, header comment. All prompts are in that file and carry a version number (`PROMPT_VERSION = "2026-12-04.2"`), which the UI displays.
+**The core design rule** is that **the model extracts or explains, and deterministic code decides** **[Code]** `server/prompts.ts`, header comment. All prompts are in that file and carry a version number (`PROMPT_VERSION = "2026-12-04.2"`), which the UI displays.
 
-### 5.1 ID card reader (vision) **[Code]** `server/prompts.js` → `ID_EXTRACT_SYSTEM`; `server/logic.js` → `compareIdToRecord`
+### 5.1 ID card reader (vision) **[Code]** `server/prompts.ts` → `ID_EXTRACT_SYSTEM`; `server/logic.ts` → `compareIdToRecord`
 
 - **What the model does:** it transcribes the fields into strict JSON:
   - `document_type`, `id_number`, `surname`, `first_names`, `date_of_birth`
@@ -132,7 +132,7 @@ CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:
   - It returns a verdict of `match`, `mismatch`, `needs_original` (the photo looks like a screen or photocopy) or `unreadable`.
   - The ID number is **masked** in the response, and the photo is **never stored**.
 
-### 5.2 Fraud risk reviewer (text) **[Code]** `server/prompts.js` → `RISK_SYSTEM`; `server/logic.js` → `computeSignals`, `rulesRisk`, `mergeRisk`
+### 5.2 Fraud risk reviewer (text) **[Code]** `server/prompts.ts` → `RISK_SYSTEM`; `server/logic.ts` → `computeSignals`, `rulesRisk`, `mergeRisk`
 
 - **What the model sees:** only **derived signals**. It never sees images or full ID numbers. The signals are:
   - channel and pensioner age
@@ -172,7 +172,7 @@ CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:
   - The result is only `approve` if the level is low *and* the AI recommended approval. Everything else goes to `human_review`.
   - When the rule floor raises the level, the result says so ("Raised to high: rule floor …").
 
-### 5.3 Help assistant (text, multilingual) **[Code]** `server/prompts.js` → `assistSystem`
+### 5.3 Help assistant (text, multilingual) **[Code]** `server/prompts.ts` → `assistSystem`
 
 - It is called "LifeCheck Helper". It replies in **English, Shona or Ndebele**, matching the language the pensioner writes in. Replies are short and warm, at most 5 sentences, with numbered steps.
 - It knows the pensioner's current status from the system, plus the service rules: the 12-month validity, the 60-day grace period, what to try if the selfie fails, and the branch and field-agent options.
@@ -183,7 +183,7 @@ CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:
   - It tells a distressed pensioner, or one who reports that someone else is collecting their money, to call the helpline.
 - Chat history is **cleaned on the server** (`sanitizeChat`): no system roles are allowed and messages have length limits. There is a rules-based FAQ fallback (`faqAnswer`).
 
-### 5.4 SMS writer (text, multilingual) **[Code]** `server/prompts.js` → `smsSystem`; `server/logic.js` → `validateSms`, `templateSms`
+### 5.4 SMS writer (text, multilingual) **[Code]** `server/prompts.ts` → `smsSystem`; `server/logic.ts` → `validateSms`, `templateSms`
 
 - There are two kinds of message:
   - **confirmed**: names the place, the reference, the next due date, and a "not you?" fraud line
@@ -191,7 +191,7 @@ CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:
 - Messages are plain text, with a maximum of 300 characters and no emojis.
 - **A validator checks every message.** The reference, date and helpline must appear **exactly as given**, and links are rejected. If a message fails, the model gets one repair attempt, and after that an English template is used.
 
-### 5.5 Reliability pipeline **[Code]** `server/caimex.js`, `.env.example`
+### 5.5 Reliability pipeline **[Code]** `server/caimex.ts`, `.env.example`
 
 Every JSON task goes through the same steps:
 1. Request in **JSON mode**.
@@ -217,23 +217,23 @@ Around that pipeline:
 
 | Principle | How it is implemented | Where |
 |---|---|---|
-| **Humans decide** | The AI can't approve anyone or block anyone. Medium and high risk go to a human review queue, and **payments are not paused during review**, because wrongly cutting off an elderly person is the worst outcome. | `server/logic.js` → `mergeRisk`; `server/prompts.js` |
-| **Faces stay on the device** | Liveness and face matching run in the browser with face-api.js. No face image is sent to CAIMEx. | `public/js/liveness.js` |
-| **Data minimisation** | The risk model sees derived signals only. ID photos are read and then discarded. ID numbers are masked in responses. | `server/logic.js` → `computeSignals`, `maskId` |
-| **The API key stays on the server** | The browser only calls `/api/*`. The key is in `.env`, which is listed in `.gitignore`. | `server.js`, `server/env.js` |
-| **Resistance to prompt injection** | Text on ID cards and pensioner chat messages are explicitly marked as untrusted data in the prompts. A live injection attempt on the help assistant was refused. | `server/prompts.js`; `README.md` "Testing" |
-| **Consent** | The pensioner explicitly agrees before the camera opens. | `public/js/app.js` |
-| **Anti-spoofing** | Random challenges, a check that the face doesn't change during the check, and flags for ID photos that look like a screen or photocopy. | `public/js/liveness.js`; `compareIdToRecord` |
-| **Abuse limits** | 30 AI requests per minute per IP, and request bodies capped at 3 MB. | `server.js` → `rateLimit`, `MAX_BODY` |
-| **Accessibility** | Large high-contrast text, spoken prompts, three languages, and agent mode for people without a phone. | `public/css/styles.css`, `public/js/liveness.js` |
-| **Fraud awareness for pensioners** | The help assistant and every SMS include scam warnings and the helpline. | `server/prompts.js` |
+| **Humans decide** | The AI can't approve anyone or block anyone. Medium and high risk go to a human review queue, and **payments are not paused during review**, because wrongly cutting off an elderly person is the worst outcome. | `server/logic.ts` → `mergeRisk`; `server/prompts.ts` |
+| **Faces stay on the device** | Liveness and face matching run in the browser with face-api.js. No face image is sent to CAIMEx. | `public/ts/liveness.ts` |
+| **Data minimisation** | The risk model sees derived signals only. ID photos are read and then discarded. ID numbers are masked in responses. | `server/logic.ts` → `computeSignals`, `maskId` |
+| **The API key stays on the server** | The browser only calls `/api/*`. The key is in `.env`, which is listed in `.gitignore`. | `server.ts`, `server/env.ts` |
+| **Resistance to prompt injection** | Text on ID cards and pensioner chat messages are explicitly marked as untrusted data in the prompts. A live injection attempt on the help assistant was refused. | `server/prompts.ts`; `README.md` "Testing" |
+| **Consent** | The pensioner explicitly agrees before the camera opens. | `public/ts/app.ts` |
+| **Anti-spoofing** | Random challenges, a check that the face doesn't change during the check, and flags for ID photos that look like a screen or photocopy. | `public/ts/liveness.ts`; `compareIdToRecord` |
+| **Abuse limits** | 30 AI requests per minute per IP, and request bodies capped at 3 MB. | `server.ts` → `rateLimit`, `MAX_BODY` |
+| **Accessibility** | Large high-contrast text, spoken prompts, three languages, and agent mode for people without a phone. | `public/css/styles.css`, `public/ts/liveness.ts` |
+| **Fraud awareness for pensioners** | The help assistant and every SMS include scam warnings and the helpline. | `server/prompts.ts` |
 
 ---
 
 ## 7. How it's built
 
 ```
-Browser (public/)                          Node server (server.js)               CAIMEx gateway
+Browser (public/)                          Node server (server.ts)               CAIMEx gateway
 ──────────────────                         ───────────────────────               ──────────────
 face-api.js liveness   ── on device ──┐
 (blink/turn/smile, 128-d face match)  │
@@ -244,21 +244,23 @@ face-api.js liveness   ── on device ──┐
                                           GET  /api/health, /api/ai-log (transparency)
 ```
 
-- **Server:** Node 20 or later with **no npm dependencies** (`package.json`). Run it with `npm start` and open http://localhost:3000.
-- **Frontend:** plain HTML, CSS and JavaScript modules in `public/`.
-- **Data:** mock pensioners and agents in `public/js/data.js`. Verifications, enrolled faces, SMS messages and the review queue are stored in the browser's `localStorage` (`public/js/store.js`).
+- **Language:** TypeScript throughout, checked in `strict` mode (`npm run typecheck`; `tsconfig.json` for the server and tests, `tsconfig.client.json` for the browser). `shared/types.ts` defines every API request and response and is used by both sides.
+- **Server:** Node 22.18 or later with **no runtime npm dependencies** and no build step: Node runs `server.ts` directly (`npm start`, then open http://localhost:3000). `typescript` and `@types/node` are dev-only.
+- **Frontend:** HTML, CSS and TypeScript modules in `public/`. The server strips the types as it serves `public/ts/*.ts` (`server/transpile.ts`), so there is no bundler. Types for the CDN libraries are in `public/ts/globals.d.ts`.
+- **Data:** mock pensioners and agents in `public/ts/data.ts`. Verifications, enrolled faces, SMS messages and the review queue are stored in the browser's `localStorage` (`public/ts/store.ts`).
 - **Tests** (`npm test`):
-  - `test/logic.test.js` covers ID comparison with OCR typos, risk signals and rules, the guardrail merge, the SMS validator, the FAQ fallback and chat cleaning.
-  - `test/caimex.test.js` starts a **mock CAIMEx gateway** and tests model fallback after a 5xx error, JSON repair, the reasoning-budget retry, the task time limit, and that no payloads are logged.
+  - `test/logic.test.ts` covers ID comparison with OCR typos, risk signals and rules, the guardrail merge, the SMS validator, the FAQ fallback and chat cleaning.
+  - `test/caimex.test.ts` starts a **mock CAIMEx gateway** and tests model fallback after a 5xx error, JSON repair, the reasoning-budget retry, the task time limit, and that no payloads are logged.
   - The team also ran all four tasks against the real gateway.
 
 ### Code size
 
 | Area | Files | Lines |
 |---|---|---|
-| Server | `server.js`, `server/*.js` | ~810 |
-| Frontend | `public/js/*.js`, `index.html` | ~1,560 |
-| Tests | `test/*.js` | ~220 |
+| Server | `server.ts`, `server/*.ts` | ~946 |
+| Shared API types | `shared/types.ts` | ~238 |
+| Frontend | `public/ts/*.ts`, `index.html` | ~2,247 |
+| Tests | `test/*.test.ts` | ~230 |
 
 ---
 

@@ -1,7 +1,8 @@
 // UI strings for the pensioner-facing screens (home, self-service, results,
 // public QR check, help assistant). Agent screens stay in English.
 // NOTE: Shona and Ndebele strings were drafted without a native speaker.
-// Have them checked before a public demo (same as PROMPTS in liveness.js).
+// Have them checked before a public demo (same as PROMPTS in liveness.ts).
+import type { Lang } from "../../shared/types.ts";
 
 export const STRINGS = {
   en: {
@@ -299,8 +300,16 @@ export const STRINGS = {
   },
 };
 
+/** Every key and value shape comes from the English table; other languages may omit keys. */
+export type Strings = (typeof STRINGS)["en"];
+export type StringKey = keyof Strings;
+const TABLES = STRINGS as Record<Lang, Partial<Strings>>;
+
+/** Strings come back as strings; structured entries (status labels, "how" list) as-is. */
+type Translated<K extends StringKey> = Strings[K] extends string ? string : Strings[K];
+
 /** Look up a string; `{name}` placeholders are filled from vars (values are NOT escaped). */
-export function translate(lang, key, vars = {}) {
-  const v = STRINGS[lang]?.[key] ?? STRINGS.en[key] ?? key;
-  return typeof v === "string" ? v.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? "") : v;
+export function translate<K extends StringKey>(lang: Lang, key: K, vars: Record<string, string | number> = {}): Translated<K> {
+  const v = TABLES[lang]?.[key] ?? STRINGS.en[key];
+  return (typeof v === "string" ? v.replace(/\{(\w+)\}/g, (_, k: string) => String(vars[k] ?? "")) : v) as Translated<K>;
 }

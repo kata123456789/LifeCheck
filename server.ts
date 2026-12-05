@@ -1,51 +1,63 @@
 // LifeCheck server: serves the web app and proxies AI tasks to CAIMEx.
 // The CAIMEx API key stays on the server and never reaches the browser.
 //
-//   node server.js            -> http://localhost:3000
+//   node server.ts            -> http://localhost:3000
 //
-import "./server/env.js";
-import { createServer } from "node:http";
+import "./server/env.ts";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import * as caimex from "./server/caimex.js";
-import * as P from "./server/prompts.js";
-import * as L from "./server/logic.js";
+import * as caimex from "./server/caimex.ts";
+import * as P from "./server/prompts.ts";
+import * as L from "./server/logic.ts";
+import { toJavaScript } from "./server/transpile.ts";
+import type {
+  AiLogResponse, AiMeta, AiRisk, AssistRequest, AssistResponse, HealthResponse, IdCheckRequest, IdCheckResponse,
+  IdExtract, Lang, Loose, RiskContext, RiskResponse, SmsFacts, SmsRequest, SmsResponse,
+} from "./shared/types.ts";
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "public");
 const MAX_BODY = 3 * 1024 * 1024; // ID photo as data URL
 
-const MIME = {
-  ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
-  ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".ts": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg",
+  ".svg": "image/svg+xml", ".ico": "image/x-icon",
 };
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, msg: string) { super(msg); this.status = status; }
+}
 
-function send(res, status, obj) {
+function send(res: ServerResponse, status: number, obj: unknown): void {
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(obj));
 }
 
-async function readJson(req) {
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   let size = 0;
-  const chunks = [];
-  for await (const c of req) {
+  const chunks: Buffer[] = [];
+  for await (const c of req as AsyncIterable<Buffer>) {
     size += c.length;
     if (size > MAX_BODY) throw new HttpError(413, "Request too large");
     chunks.push(c);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); }
-  catch (_) { throw new HttpError(400, "Invalid JSON"); }
+  let body: unknown;
+  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); }
+  catch { throw new HttpError(400, "Invalid JSON"); }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "JSON body must be an object");
+  return body as Record<string, unknown>;
 }
 
 // Simple per-IP rate limit for AI endpoints (protects the CAIMEx budget).
-const buckets = new Map();
-function rateLimit(ip, limit = 30, windowMs = 60000) {
+const buckets = new Map<string, { n: number; reset: number }>();
+function rateLimit(ip: string, limit = 30, windowMs = 60000): void {
   const now = Date.now();
   const b = buckets.get(ip) || { n: 0, reset: now + windowMs };
   if (now > b.reset) { b.n = 0; b.reset = now + windowMs; }
@@ -54,13 +66,17 @@ function rateLimit(ip, limit = 30, windowMs = 60000) {
   if (b.n > limit) throw new HttpError(429, "Too many requests, slow down");
 }
 
-const aiMeta = (source, extra = {}) => ({ source, promptVersion: P.PROMPT_VERSION, ...extra });
+const aiMeta = (source: AiMeta["source"], extra: Partial<AiMeta> = {}): AiMeta => ({ source, promptVersion: P.PROMPT_VERSION, ...extra });
+const LANGS: Lang[] = ["en", "sn", "nd"];
+const pickLang = (v: unknown): Lang => (LANGS.includes(v as Lang) ? (v as Lang) : "en");
 
 // ---------------------------------------------------------------------------
-// API handlers
+// API handlers. Bodies are untrusted, hence Loose<...>.
 // ---------------------------------------------------------------------------
-const api = {
-  async "GET /api/health"() {
+type Handler = (body: Record<string, unknown>) => Promise<object>;
+
+const api: Record<string, Handler> = {
+  async "GET /api/health"(): Promise<HealthResponse> {
     const ping = await caimex.ping();
     return {
       caimex: { configured: caimex.enabled(), reachable: ping.ok, reason: ping.reason, baseUrl: caimex.config.baseUrl },
@@ -69,17 +85,18 @@ const api = {
     };
   },
 
-  async "GET /api/ai-log"() {
+  async "GET /api/ai-log"(): Promise<AiLogResponse> {
     return { events: caimex.getAuditLog() };
   },
 
   // 1. ID card: vision model extracts, code compares.
-  async "POST /api/id-check"(body) {
-    const { image, record, demo } = body;
+  async "POST /api/id-check"(raw): Promise<IdCheckResponse> {
+    const { image, record, demo } = raw as Loose<IdCheckRequest>;
     if (typeof image !== "string" || !/^data:image\/(jpeg|png|webp);base64,/.test(image)) throw new HttpError(400, "image must be a JPEG/PNG data URL");
     if (!record?.id || !record?.name) throw new HttpError(400, "record {id, name, dob} required");
+    const rec = { id: String(record.id), name: String(record.name), dob: String(record.dob ?? "") };
     try {
-      const r = await caimex.chatJson({
+      const r = await caimex.chatJson<IdExtract>({
         task: "id-check",
         models: caimex.config.visionModels,
         messages: [
@@ -89,21 +106,21 @@ const api = {
         validate: L.validateIdExtract,
         maxTokens: 400,
       });
-      const cmp = L.compareIdToRecord(r.data, record, { demo: demo === true });
+      const cmp = L.compareIdToRecord(r.data, rec, { demo: demo === true });
       // Return masked values only; the image itself is never stored.
       return { ...cmp, extracted: { document_type: r.data.document_type, legibility: r.data.legibility }, ai: aiMeta("caimex", { model: r.model, latencyMs: r.latencyMs }) };
     } catch (e) {
-      caimex.logEvent({ task: "id-check", outcome: "fallback", note: e.message });
-      return { verdict: "ai_unavailable", checks: [], warnings: ["Automatic ID reading is unavailable. Check the card by hand."], ai: aiMeta("fallback", { error: e.message }) };
+      caimex.logEvent({ task: "id-check", outcome: "fallback", note: caimex.errorMessage(e) });
+      return { verdict: "ai_unavailable", checks: [], warnings: ["Automatic ID reading is unavailable. Check the card by hand."], ai: aiMeta("fallback", { error: caimex.errorMessage(e) }) };
     }
   },
 
   // 2. Risk review: signals computed in code; AI explains; rules set a floor.
-  async "POST /api/risk"(body) {
-    const signals = L.computeSignals(body);
+  async "POST /api/risk"(raw): Promise<RiskResponse> {
+    const signals = L.computeSignals(raw as Loose<RiskContext>);
     const rules = L.rulesRisk(signals);
     try {
-      const r = await caimex.chatJson({
+      const r = await caimex.chatJson<AiRisk>({
         task: "risk-review",
         models: caimex.config.textModels,
         messages: [
@@ -115,26 +132,28 @@ const api = {
       });
       return { ...L.mergeRisk(r.data, rules, signals), signals, rules, ai: aiMeta("caimex", { model: r.model, latencyMs: r.latencyMs }) };
     } catch (e) {
-      caimex.logEvent({ task: "risk-review", outcome: "fallback", note: e.message });
+      caimex.logEvent({ task: "risk-review", outcome: "fallback", note: caimex.errorMessage(e) });
       return {
         risk_level: rules.risk_level, risk_score: rules.risk_score, reasons: rules.reasons,
         recommended_action: rules.risk_level === "low" ? "approve" : "human_review",
         reviewer_summary: "Rules-based assessment (AI review unavailable).",
-        guardrail: null, signals, rules, ai: aiMeta("fallback", { error: e.message }),
+        guardrail: null, signals, rules, ai: aiMeta("fallback", { error: caimex.errorMessage(e) }),
       };
     }
   },
 
   // 3. Pensioner help chat.
-  async "POST /api/assist"(body) {
-    const lang = ["en", "sn", "nd"].includes(body.lang) ? body.lang : "en";
+  async "POST /api/assist"(raw): Promise<AssistResponse> {
+    const body = raw as Loose<AssistRequest>;
+    const lang = pickLang(body.lang);
     const messages = L.sanitizeChat(body.messages);
-    if (!messages.length || messages.at(-1).role !== "user") throw new HttpError(400, "last message must be from user");
+    const last = messages.at(-1);
+    if (!last || last.role !== "user") throw new HttpError(400, "last message must be from user");
     const ctx = {
       first_name: String(body.context?.firstName || "").slice(0, 40) || undefined,
       proof_of_life_status: String(body.context?.status || "unknown").slice(0, 30),
-      due_date: body.context?.due || undefined,
-      payments_pause_on: body.context?.suspendOn || undefined,
+      due_date: body.context?.due ? String(body.context.due) : undefined,
+      payments_pause_on: body.context?.suspendOn ? String(body.context.suspendOn) : undefined,
     };
     try {
       const r = await caimex.chatText({
@@ -145,17 +164,18 @@ const api = {
       });
       return { reply: r.text, ai: aiMeta("caimex", { model: r.model, latencyMs: r.latencyMs }) };
     } catch (e) {
-      caimex.logEvent({ task: "assist", outcome: "fallback", note: e.message });
-      return { reply: L.faqAnswer(messages.at(-1).content), ai: aiMeta("fallback", { error: e.message }) };
+      caimex.logEvent({ task: "assist", outcome: "fallback", note: caimex.errorMessage(e) });
+      return { reply: L.faqAnswer(last.content), ai: aiMeta("fallback", { error: caimex.errorMessage(e) }) };
     }
   },
 
   // 4. Localised SMS, validated to contain the exact facts.
-  async "POST /api/sms"(body) {
-    const lang = ["en", "sn", "nd"].includes(body.lang) ? body.lang : "en";
+  async "POST /api/sms"(raw): Promise<SmsResponse> {
+    const body = raw as Loose<SmsRequest>;
+    const lang = pickLang(body.lang);
     const kind = body.kind === "pending" ? "pending" : "confirmed";
     const f = body.facts || {};
-    const facts = {
+    const facts: SmsFacts = {
       first_name: String(f.first_name || "").slice(0, 30),
       verified_on: String(f.verified_on || "").slice(0, 40),
       where: String(f.where || "").slice(0, 120),
@@ -166,7 +186,7 @@ const api = {
     const fallback = L.templateSms(facts, kind);
     if (lang === "en") return { sms: fallback, ai: aiMeta("template") }; // English needs no model call
     try {
-      const r = await caimex.chatJson({
+      const r = await caimex.chatJson<{ sms: string }>({
         task: `sms-${kind}-${lang}`,
         models: caimex.config.textModels,
         messages: [{ role: "system", content: P.smsSystem(lang, kind) }, { role: "user", content: P.smsUser(kind === "pending" ? { ...facts, next_due: undefined } : facts) }],
@@ -175,47 +195,52 @@ const api = {
       });
       return { sms: r.data.sms, english: fallback, ai: aiMeta("caimex", { model: r.model, latencyMs: r.latencyMs }) };
     } catch (e) {
-      caimex.logEvent({ task: `sms-${kind}-${lang}`, outcome: "fallback", note: e.message });
-      return { sms: fallback, ai: aiMeta("fallback", { error: e.message }) };
+      caimex.logEvent({ task: `sms-${kind}-${lang}`, outcome: "fallback", note: caimex.errorMessage(e) });
+      return { sms: fallback, ai: aiMeta("fallback", { error: caimex.errorMessage(e) }) };
     }
   },
 };
 
 // ---------------------------------------------------------------------------
-// Static files
+// Static files (browser .ts is served as JavaScript with types stripped)
 // ---------------------------------------------------------------------------
-async function serveStatic(req, res) {
-  let path = decodeURIComponent(new URL(req.url, "http://x").pathname);
+async function serveStatic(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  let path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
   if (path.endsWith("/")) path += "index.html";
   const file = normalize(join(PUBLIC, path));
   if (!file.startsWith(PUBLIC)) throw new HttpError(403, "Forbidden");
+  if (file.endsWith(".d.ts")) throw new HttpError(404, "Not found");
+  let mtimeMs: number;
   try {
     const st = await stat(file);
     if (!st.isFile()) throw new Error();
-  } catch (_) { throw new HttpError(404, "Not found"); }
-  res.writeHead(200, { "content-type": MIME[extname(file)] || "application/octet-stream", "cache-control": "no-cache" });
-  res.end(await readFile(file));
+    mtimeMs = st.mtimeMs;
+  } catch { throw new HttpError(404, "Not found"); }
+  const ext = extname(file);
+  const body = ext === ".ts" ? toJavaScript(file, await readFile(file, "utf8"), mtimeMs) : await readFile(file);
+  res.writeHead(200, { "content-type": MIME[ext] || "application/octet-stream", "cache-control": "no-cache" });
+  res.end(req.method === "HEAD" ? undefined : body);
 }
 
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url, "http://x");
+  const url = new URL(req.url ?? "/", "http://x");
   try {
     if (url.pathname.startsWith("/api/")) {
       const handler = api[`${req.method} ${url.pathname}`];
       if (!handler) throw new HttpError(404, "Unknown endpoint");
-      if (req.method === "POST") rateLimit(req.socket.remoteAddress);
-      const body = req.method === "POST" ? await readJson(req) : null;
+      if (req.method === "POST") rateLimit(req.socket.remoteAddress ?? "unknown");
+      const body = req.method === "POST" ? await readJson(req) : {};
       return send(res, 200, await handler(body));
     }
     if (req.method !== "GET" && req.method !== "HEAD") throw new HttpError(405, "Method not allowed");
     await serveStatic(req, res);
   } catch (e) {
-    const status = e.status || 500;
+    const status = e instanceof HttpError ? e.status : 500;
     if (status === 500) console.error(e);
-    if (!res.headersSent) send(res, status, { error: status === 500 ? "Internal error" : e.message });
+    if (!res.headersSent) send(res, status, { error: status === 500 ? "Internal error" : caimex.errorMessage(e) });
   }
 });
 

@@ -8,7 +8,8 @@ try {
   for (const line of readFileSync(join(root, ".env"), "utf8").split(/\r?\n/)) {
     const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
     if (!m || line.trim().startsWith("#")) continue;
-    const val = m[2].replace(/^(['"])(.*)\1$/, "$2");
-    if (process.env[m[1]] === undefined) process.env[m[1]] = val;
+    const [, key, raw] = m as unknown as [string, string, string];
+    const val = raw.replace(/^(['"])(.*)\1$/, "$2");
+    if (process.env[key] === undefined) process.env[key] = val;
   }
-} catch (_) { /* no .env: fine, run in fallback mode */ }
+} catch { /* no .env: fine, run in fallback mode */ }

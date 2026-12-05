@@ -8,9 +8,10 @@ Each year, NSSA pensioners in Zimbabwe have to renew a paper **life certificate*
 cp .env.example .env        # add your CAIMEX_API_KEY
 npm start                   # http://localhost:3000
 npm test                    # 23 tests: guardrails/validators + CAIMEx client against a mock gateway
+npm install && npm run typecheck   # optional: strict TypeScript check (dev-only dependencies)
 ```
 
-You need Node 20 or later. There are no npm dependencies. Without an API key, every AI feature falls back to clearly labelled rules, so the demo still works.
+You need Node 22.18 or later. The whole project is TypeScript, and there are no runtime npm dependencies and no build step: Node runs the server's `.ts` files directly, and the server strips types from the browser's `.ts` modules as it serves them. `typescript` and `@types/node` are dev-only, for `npm run typecheck`. Without an API key, every AI feature falls back to clearly labelled rules, so the demo still works.
 
 Camera access needs `localhost` or HTTPS. To test on a phone, use a tunnel such as `ngrok http 3000`.
 
@@ -37,7 +38,7 @@ Cases that are not low risk go to a **human review queue**.
 ## Architecture
 
 ```
-Browser (public/)                          Node server (server.js)               CAIMEx gateway
+Browser (public/)                          Node server (server.ts)               CAIMEx gateway
 ──────────────────                         ───────────────────────               ──────────────
 face-api.js liveness   ── on device ──┐
 (blink/turn/smile, 128-d face match)  │
@@ -66,7 +67,7 @@ We tested every model this key unlocks on our real tasks:
 
 ## How we use CAIMEx (prompt design)
 
-All prompts are in [`server/prompts.js`](server/prompts.js). They are versioned (`PROMPT_VERSION`), and the version is shown in the UI.
+All prompts are in [`server/prompts.ts`](server/prompts.ts). They are versioned (`PROMPT_VERSION`), and the version is shown in the UI.
 
 | Task | Model input | Contract | What code does around it |
 |---|---|---|---|
@@ -108,7 +109,7 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
 ## Testing
 
 - **Unit tests** cover the ID comparison (including OCR typos such as 0↔O), risk signals and rules, the guardrail merge, the SMS fact validator, the FAQ fallback and chat cleaning.
-- **Mock-gateway tests** (`test/caimex.test.js`) start a fake CAIMEx gateway and check:
+- **Mock-gateway tests** (`test/caimex.test.ts`) start a fake CAIMEx gateway and check:
   - model fallback after a 5xx error
   - JSON repair
   - retry with a bigger token budget when a reasoning model runs out
@@ -120,7 +121,7 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
 
 - **Built by the team:**
   - the web app, both modes, and the liveness challenge engine (blink, turn and smile detection from landmarks)
-  - the Node server, the CAIMEx client (retry, fallback, repair, time limit), all prompts, validators, risk rules and guardrails
+  - the TypeScript server, the shared API types, the CAIMEx client (retry, fallback, repair, time limit), all prompts, validators, risk rules and guardrails
   - the tests
 - **CAIMEx (Econet)** provides the AI models listed above.
 - **[@vladmandic/face-api](https://github.com/vladmandic/face-api)** (MIT) supplies the on-device face detection, landmarks, expressions and descriptors, together with its pretrained models.
@@ -133,5 +134,5 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
 ## Known limitations
 
 - **Mock data.** Records are kept in the browser (`localStorage`). In production they would come from NSSA's records through an API, and the reference face would come from the national ID photo.
-- **Translations.** The Shona and Ndebele screen text (`public/js/i18n.js`) and liveness prompts were written by the team and need checking by a native speaker.
+- **Translations.** The Shona and Ndebele screen text (`public/ts/i18n.ts`) and liveness prompts were written by the team and need checking by a native speaker.
 - **Spoofing.** On-device liveness is a challenge-response check, not certified presentation-attack detection. A production system would add a certified PAD SDK.

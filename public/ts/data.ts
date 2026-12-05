@@ -1,7 +1,8 @@
 // Mock registry data for the demo. In production this would come from the
 // pension fund's beneficiary database via an authenticated API.
+import type { Agent, Pensioner } from "./types.ts";
 
-export const PENSIONERS = [
+export const PENSIONERS: Pensioner[] = [
   {
     id: "63-123456-A-42",
     pensionNo: "NP-100234",
@@ -54,7 +55,7 @@ export const PENSIONERS = [
   },
 ];
 
-export const AGENTS = [
+export const AGENTS: Agent[] = [
   { id: "AG-1021", pin: "1234", name: "Rudo Makoni", branch: "Harare First St Branch", lat: -17.8292, lng: 31.0522 },
   { id: "AG-2044", pin: "1234", name: "Themba Sibanda", branch: "Bulawayo Main St Branch", lat: -20.1539, lng: 28.5868 },
   { id: "FA-3007", pin: "1234", name: "Nyasha Gumbo", branch: "Field Agent – Mutare Rural", lat: -18.9707, lng: 32.6709 },

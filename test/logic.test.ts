@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import * as L from "../server/logic.js";
-import { extractJson } from "../server/caimex.js";
+import * as L from "../server/logic.ts";
+import { extractJson } from "../server/caimex.ts";
+import type { AiRisk, IdExtract, PensionRecord, RiskContext } from "../shared/types.ts";
 
-const record = { id: "63-123456-A-42", name: "Tendai Moyo", dob: "1951-03-14" };
-const goodExtract = {
+const record: PensionRecord = { id: "63-123456-A-42", name: "Tendai Moyo", dob: "1951-03-14" };
+const goodExtract: IdExtract = {
   document_type: "national_id", id_number: "63-123456 A 42", surname: "MOYO", first_names: "TENDAI",
   date_of_birth: "1951-03-14", legibility: "good", screen_or_photocopy_suspected: false, quality_issues: [],
 };
@@ -18,9 +19,9 @@ test("extractJson handles fences, prose and nested braces", () => {
 
 test("validateIdExtract accepts a valid object and rejects bad ones", () => {
   assert.deepEqual(L.validateIdExtract(goodExtract), []);
-  assert.ok(L.validateIdExtract({ ...goodExtract, document_type: "selfie" }).length);
+  assert.ok(L.validateIdExtract({ ...goodExtract, document_type: "selfie" as never }).length);
   assert.ok(L.validateIdExtract({ ...goodExtract, date_of_birth: "14/03/1951" }).length);
-  assert.ok(L.validateIdExtract({ ...goodExtract, quality_issues: "blur" }).length);
+  assert.ok(L.validateIdExtract({ ...goodExtract, quality_issues: "blur" as never }).length);
 });
 
 test("ID comparison: match, mismatch, unreadable, screen", () => {
@@ -33,7 +34,7 @@ test("ID comparison: match, mismatch, unreadable, screen", () => {
 
 test("ID comparison masks the ID number it returns", () => {
   const r = L.compareIdToRecord(goodExtract, record);
-  assert.ok(!r.checks[0].found.includes("123456"));
+  assert.ok(!r.checks[0].found?.includes("123456"));
 });
 
 test("name matching tolerates one OCR typo in long names but not short ones", () => {
@@ -48,7 +49,7 @@ test("haversine distance Harare→Bulawayo ≈ 365 km", () => {
   assert.ok(d > 350 && d < 380, `got ${d}`);
 });
 
-const baseCtx = {
+const baseCtx: RiskContext = {
   channel: "agent",
   pensioner: { age: 74, statusBefore: "due", daysSinceLast: 340 },
   face: { verdict: "pass", score: 82, enrolledNow: false },
@@ -56,18 +57,18 @@ const baseCtx = {
   liveness: { simulated: false, attempts: 1 },
   localHour: 10,
   agent: { lastHour: 1, today: 4, branchLat: -17.8292, branchLng: 31.0522, isField: false },
-  gps: { lat: -17.8295, lng: 31.0525, source: "Device GPS" },
+  gps: { lat: -17.8295, lng: 31.0525, accuracy: 10, source: "Device GPS" },
   idDocument: "match",
 };
 
 test("clean agent verification is low risk", () => {
   const s = L.computeSignals(baseCtx);
-  assert.equal(s.distance_from_branch_km < 1, true);
+  assert.equal((s.distance_from_branch_km ?? Infinity) < 1, true);
   assert.equal(L.rulesRisk(s).risk_level, "low");
 });
 
 test("agent far from branch is high risk (floor)", () => {
-  const s = L.computeSignals({ ...baseCtx, gps: { lat: -20.15, lng: 28.58, source: "Device GPS" } });
+  const s = L.computeSignals({ ...baseCtx, gps: { lat: -20.15, lng: 28.58, accuracy: 10, source: "Device GPS" } });
   const r = L.rulesRisk(s);
   assert.equal(r.risk_level, "high");
   assert.equal(r.floor, "high");
@@ -78,7 +79,7 @@ test("ID mismatch override is high risk", () => {
 });
 
 test("signals are clamped and sanitised", () => {
-  const s = L.computeSignals({ ...baseCtx, pensioner: { age: 999, statusBefore: "x".repeat(100) }, localHour: 77 });
+  const s = L.computeSignals({ ...baseCtx, pensioner: { age: 999, statusBefore: "x".repeat(100) as never }, localHour: 77 });
   assert.equal(s.pensioner_age, 130);
   assert.equal(s.status_before_verification.length, 20);
   assert.equal(s.local_hour, 23);
@@ -87,7 +88,7 @@ test("signals are clamped and sanitised", () => {
 test("guardrail: AI cannot lower risk below rule floor, and non-low always goes to a human", () => {
   const s = L.computeSignals({ ...baseCtx, idDocument: "mismatch" });
   const rules = L.rulesRisk(s);
-  const ai = { risk_level: "low", risk_score: 10, reasons: [{ signal: "face_similarity_pct", explanation: "fine" }], recommended_action: "approve", reviewer_summary: "ok" };
+  const ai: AiRisk = { risk_level: "low", risk_score: 10, reasons: [{ signal: "face_similarity_pct", explanation: "fine" }], recommended_action: "approve", reviewer_summary: "ok" };
   const m = L.mergeRisk(ai, rules, s);
   assert.equal(m.risk_level, "high");
   assert.equal(m.recommended_action, "human_review");
@@ -96,7 +97,7 @@ test("guardrail: AI cannot lower risk below rule floor, and non-low always goes 
 
 test("guardrail: ungrounded reasons are flagged", () => {
   const s = L.computeSignals(baseCtx);
-  const ai = { risk_level: "medium", risk_score: 40, reasons: [{ signal: "made_up_signal", explanation: "x" }], recommended_action: "approve", reviewer_summary: "x" };
+  const ai: AiRisk = { risk_level: "medium", risk_score: 40, reasons: [{ signal: "made_up_signal", explanation: "x" }], recommended_action: "approve", reviewer_summary: "x" };
   const m = L.mergeRisk(ai, L.rulesRisk(s), s);
   assert.equal(m.reasons[0].grounded, false);
   assert.equal(m.recommended_action, "human_review"); // medium never auto-approves
@@ -129,7 +130,7 @@ test("sanitizeChat drops system roles and truncates", () => {
 });
 
 test("demo specimen card: specimen warnings relaxed, field matching is not", () => {
-  const specimen = { ...goodExtract, document_type: "other", screen_or_photocopy_suspected: true, quality_issues: ["specimen watermark"] };
+  const specimen: IdExtract = { ...goodExtract, document_type: "other", screen_or_photocopy_suspected: true, quality_issues: ["specimen watermark"] };
   assert.equal(L.compareIdToRecord(specimen, record).verdict, "needs_original");
   const demo = L.compareIdToRecord(specimen, record, { demo: true });
   assert.equal(demo.verdict, "match");

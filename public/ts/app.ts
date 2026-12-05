@@ -1,38 +1,59 @@
-import { AGENTS, PENSIONERS } from "./data.js";
-import * as store from "./store.js";
-import * as ai from "./ai.js";
+import type {
+  AiMeta, AssistContext, Gps, IdCheckResponse, IdDocumentStatus, IdVerdict, Lang, Offline, RiskContext, RiskLevel, RiskResponse,
+} from "../../shared/types.ts";
+import { AGENTS, PENSIONERS } from "./data.ts";
+import * as store from "./store.ts";
+import * as ai from "./ai.ts";
+import { isOffline } from "./ai.ts";
 import {
   loadModels, startCamera, stopCamera, runLiveness, euclidean, matchScore,
-  MATCH_THRESHOLD, PROMPTS, CHALLENGE_ICONS,
-} from "./liveness.js";
-import { icon, hydrateIcons } from "./icons.js";
-import { translate } from "./i18n.js";
+  MATCH_THRESHOLD, PROMPTS, CHALLENGE_ICONS, type PromptKind,
+} from "./liveness.ts";
+import { icon, hydrateIcons } from "./icons.ts";
+import { translate, type StringKey } from "./i18n.ts";
+import type { AgentSession, FaceDecision, LivenessPass, Pensioner, Review, VerificationRecord } from "./types.ts";
+
+type Risk = RiskResponse | Offline | null;
 
 // ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------
-const $ = (sel, root = document) => root.querySelector(sel);
+/** Required element: throws if missing (a template bug, not a runtime state). */
+function $<T extends Element = HTMLElement>(sel: string, root: ParentNode = document): T {
+  const el = root.querySelector<T>(sel);
+  if (!el) throw new Error(`LifeCheck: missing element ${sel}`);
+  return el;
+}
+/** Optional element: null if the view has changed (e.g. after an await). */
+const $opt = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document): T | null => root.querySelector<T>(sel);
+const $all = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document): T[] => [...root.querySelectorAll<T>(sel)];
+
 const app = $("#app");
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const fmtDate = (d) => new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
-const fmtTime = (d) => new Date(d).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
-const age = (dob) => Math.floor((Date.now() - new Date(dob)) / (365.25 * 86400000));
-const maskName = (n) => n.split(" ").map((w) => w[0] + "•".repeat(Math.max(2, w.length - 1))).join(" ");
-const maskPhone = (p) => p.slice(0, 8) + p.slice(8, -4).replace(/\d/g, "•") + p.slice(-4);
-const initials = (n) => n.split(" ").map((w) => w[0]).join("").slice(0, 2);
+const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+const fmtDate = (d: string | number | Date) => new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+const fmtTime = (d: string | number | Date) => new Date(d).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const age = (dob: string) => Math.floor((Date.now() - new Date(dob).getTime()) / (365.25 * 86400000));
+const maskName = (n: string) => n.split(" ").map((w) => w[0] + "•".repeat(Math.max(2, w.length - 1))).join(" ");
+const maskPhone = (p: string) => p.slice(0, 8) + p.slice(8, -4).replace(/\d/g, "•") + p.slice(-4);
+const initials = (n: string) => n.split(" ").map((w) => w[0]).join("").slice(0, 2);
+const firstName = (n: string) => n.split(" ")[0];
 const DAY = 86400000;
 
-let lang = "en";
-try { lang = localStorage.getItem("lifecheck.lang") || "en"; } catch (_) {}
+const LANGS: Lang[] = ["en", "sn", "nd"];
+const asLang = (v: unknown): Lang => (LANGS.includes(v as Lang) ? (v as Lang) : "en");
+
+let lang: Lang = "en";
+try { lang = asLang(localStorage.getItem("lifecheck.lang")); } catch { /* storage blocked */ }
 /** Pensioner-facing text in the selected language. Vars are inserted raw: escape them first. */
-const t = (key, vars) => translate(lang, key, vars);
-let cleanup = null; // stops camera / aborts liveness when leaving a view
-let rerender = null; // redraws the current pensioner screen when the language changes
-const session = { agent: null };
-try { session.agent = JSON.parse(sessionStorage.getItem("lifecheck.agent")); } catch (_) {}
+const t = <K extends StringKey>(key: K, vars?: Record<string, string | number>) => translate(lang, key, vars);
+let cleanup: (() => void) | null = null; // stops camera / aborts liveness when leaving a view
+let rerender: (() => void) | null = null; // redraws the current pensioner screen when the language changes
+const session: { agent: AgentSession | null } = { agent: null };
+try { session.agent = JSON.parse(sessionStorage.getItem("lifecheck.agent") ?? "null") as AgentSession | null; } catch { /* storage blocked */ }
 
 /** `again`: how to redraw this screen in a new language (omit for agent and camera screens). */
-function setView(html, again = null) {
+function setView(html: string, again: (() => void) | null = null): void {
   if (cleanup) { cleanup(); cleanup = null; }
   hideSms();
   rerender = again;
@@ -42,7 +63,7 @@ function setView(html, again = null) {
 }
 
 // Verification-flow chrome: step header with progress bar, result icon, privacy note.
-function stepHeader(n, total, back) {
+function stepHeader(n: number, total: number, back?: string): string {
   const pct = Math.round((n / total) * 100);
   return `<div class="flow-head">
     ${back ? `<a class="flow-back" href="${back}" aria-label="Back">${icon("arrow-left", { size: 22 })}</a>` : `<span class="flow-back" aria-hidden="true"></span>`}
@@ -51,49 +72,52 @@ function stepHeader(n, total, back) {
   </div>`;
 }
 
-const RESULT_ICONS = { ok: "check", pending: "clock", warn: "triangle-alert" };
-function resultIcon(kind) {
+type ResultKind = "ok" | "pending" | "warn";
+const RESULT_ICONS: Record<ResultKind, string> = { ok: "check", pending: "clock", warn: "triangle-alert" };
+function resultIcon(kind: ResultKind): string {
   return `<div class="result-icon result-${kind}" aria-hidden="true">${icon(RESULT_ICONS[kind], { size: 36 })}</div>`;
 }
 
-function secureNote(text = t("secureFace")) {
+function secureNote(text: string = t("secureFace")): string {
   return `<p class="secure-note">${icon("lock", { size: 14 })}<span>${esc(text)}</span></p>`;
 }
 
 /** l: "en" on agent screens, the pensioner's language elsewhere. */
-function statusPill(p, l = "en") {
+function statusPill(p: Pensioner, l: Lang = "en"): string {
   const s = store.statusOf(p);
   return `<span class="pill pill-${s.code}">${esc(translate(l, "status")[s.code])}</span>`;
 }
 
 /** Record value masked the same way the server masks the ID number it read from the card. */
-const maskId = (id) => {
+const maskId = (id: string): string => {
   const n = String(id || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   return n.length <= 4 ? "••••" : `${n.slice(0, 2)}••••${n.slice(-3)}`;
 };
 
-function aiTag(meta) {
+function aiTag(meta: AiMeta | undefined): string {
   if (!meta) return "";
-  if (meta.source === "caimex") return `<span class="ai-tag" title="Prompt ${esc(meta.promptVersion)}">${icon("sparkles", { size: 13 })} CAIMEx · ${esc(meta.model)} · ${(meta.latencyMs / 1000).toFixed(1)}s</span>`;
+  if (meta.source === "caimex") return `<span class="ai-tag" title="Prompt ${esc(meta.promptVersion)}">${icon("sparkles", { size: 13 })} CAIMEx · ${esc(meta.model)} · ${((meta.latencyMs ?? 0) / 1000).toFixed(1)}s</span>`;
   if (meta.source === "template") return `<span class="ai-tag muted-tag">Template</span>`;
   if (meta.source === "offline") return `<span class="ai-tag warn-tag">Server unreachable</span>`;
   return `<span class="ai-tag warn-tag" title="${esc(meta.error || "")}">${icon("rotate-ccw", { size: 13 })} Rules fallback (AI unavailable)</span>`;
 }
 
-const RISK_LABEL = { low: "Low risk", medium: "Medium risk", high: "High risk" };
-const riskPill = (lvl) => `<span class="pill pill-risk-${esc(lvl)}">${RISK_LABEL[lvl] || "Unscored"}</span>`;
+const RISK_LABEL: Record<RiskLevel, string> = { low: "Low risk", medium: "Medium risk", high: "High risk" };
+const riskPill = (lvl: RiskLevel | "") => `<span class="pill pill-risk-${esc(lvl)}">${(lvl && RISK_LABEL[lvl]) || "Unscored"}</span>`;
+/** The scored risk, or null when the review was unavailable. */
+const scored = (r: Risk): RiskResponse | null => (r && !isOffline(r) ? r : null);
 
 // ---------------------------------------------------------------------------
 // Simulated SMS (text written by CAIMEx in the pensioner's language)
 // ---------------------------------------------------------------------------
-let smsTimer = null;
-function hideSms() {
+let smsTimer: ReturnType<typeof setTimeout> | undefined;
+function hideSms(): void {
   clearTimeout(smsTimer);
   const el = document.getElementById("sms");
   if (el) el.hidden = true;
 }
 
-function showSms(to, text, meta) {
+function showSms(to: string, text: string, meta?: AiMeta): void {
   store.addSms({ to, text, at: new Date().toISOString() });
   $("#sms-to").textContent = `to ${to}`;
   $("#sms-text").textContent = text;
@@ -108,17 +132,17 @@ function showSms(to, text, meta) {
 }
 $("#sms .sms-close").addEventListener("click", hideSms);
 
-async function sendConfirmationSms(p, rec) {
+async function sendConfirmationSms(p: Pensioner, rec: VerificationRecord): Promise<void> {
   const pending = rec.review?.status === "pending";
   const facts = {
-    first_name: p.name.split(" ")[0],
+    first_name: firstName(p.name),
     verified_on: fmtTime(rec.timestamp),
-    where: rec.channel === "agent" ? `at ${rec.agent.branch} (agent ${rec.agent.id})` : "via self-service",
+    where: rec.channel === "agent" && rec.agent ? `at ${rec.agent.branch} (agent ${rec.agent.id})` : "via self-service",
     reference: rec.ref,
     next_due: fmtDate(rec.validUntil),
   };
   const r = await ai.sms(facts, lang, pending ? "pending" : "confirmed");
-  const text = r.sms || (pending
+  const text = (!isOffline(r) && r.sms) || (pending
     ? `LifeCheck: Dear ${facts.first_name}, we received your proof of life (Ref ${rec.ref}). A staff member will check it. Your pension is NOT paused while we check. Questions? Call 0800 000 000 (free).`
     : `LifeCheck: Dear ${facts.first_name}, your proof of life was confirmed on ${facts.verified_on} ${facts.where}. Ref ${facts.reference}. Pension payments continue. Next due ${facts.next_due}. Not you? Call 0800 000 000 (free).`);
   showSms(p.phone, text, r.ai);
@@ -127,41 +151,44 @@ async function sendConfirmationSms(p, rec) {
 // ---------------------------------------------------------------------------
 // Help assistant (CAIMEx, multilingual)
 // ---------------------------------------------------------------------------
-const help = { open: false, msgs: [], ctx: {}, busy: false };
-const HELP_CHIPS = {
+interface HelpMessage { role: "user" | "assistant"; content: string; ai?: AiMeta }
+const help: { open: boolean; msgs: HelpMessage[]; ctx: AssistContext; busy: boolean } = { open: false, msgs: [], ctx: {}, busy: false };
+const HELP_CHIPS: Record<Lang, string[]> = {
   en: ["Why were my payments stopped?", "The selfie isn't working", "Someone asked for my PIN"],
   sn: ["Nei mari yangu yakamiswa?", "Selfie hairikushanda", "Mumwe munhu andikumbira PIN yangu"],
   nd: ["Kungani imali yami imisiwe?", "I-selfie ayisebenzi", "Omunye ungicela i-PIN yami"],
 };
 
-function setHelpContext(p) {
+function setHelpContext(p: Pensioner | null): void {
   if (!p) { help.ctx = {}; return; }
   const s = store.statusOf(p);
-  help.ctx = { firstName: p.name.split(" ")[0], status: s.code, due: fmtDate(s.due), suspendOn: fmtDate(s.suspendOn) };
+  help.ctx = { firstName: firstName(p.name), status: s.code, due: fmtDate(s.due), suspendOn: fmtDate(s.suspendOn) };
 }
 
-function renderHelp() {
+function renderHelp(): void {
   const panel = $("#help-panel");
   $("#help-fab").setAttribute("aria-expanded", String(help.open));
   panel.hidden = !help.open;
   if (!help.open) return;
   const log = $("#help-log");
-  log.innerHTML = (help.msgs.length ? help.msgs : [{ role: "assistant", content: t("helpGreeting") }])
+  const shown: HelpMessage[] = help.msgs.length ? help.msgs : [{ role: "assistant", content: t("helpGreeting") }];
+  log.innerHTML = shown
     .map((m) => `<div class="msg msg-${m.role}">${esc(m.content)}${m.ai ? `<div class="msg-meta">${aiTag(m.ai)}</div>` : ""}</div>`).join("")
     + (help.busy ? `<div class="msg msg-assistant typing">…</div>` : "");
   log.scrollTop = log.scrollHeight;
-  $("#help-chips").innerHTML = (HELP_CHIPS[lang] || HELP_CHIPS.en).map((c) => `<button type="button" class="chip">${esc(c)}</button>`).join("");
-  $("#help-chips").querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => askHelp(b.textContent)));
+  const chips = $("#help-chips");
+  chips.innerHTML = HELP_CHIPS[lang].map((c) => `<button type="button" class="chip">${esc(c)}</button>`).join("");
+  $all(".chip", chips).forEach((b) => b.addEventListener("click", () => askHelp(b.textContent ?? "")));
 }
 
-async function askHelp(text) {
+async function askHelp(text: string): Promise<void> {
   text = text.trim();
   if (!text || help.busy) return;
   help.msgs.push({ role: "user", content: text });
   help.busy = true; renderHelp();
   const r = await ai.assist(help.msgs.map(({ role, content }) => ({ role, content })), lang, help.ctx);
   help.busy = false;
-  help.msgs.push({ role: "assistant", content: r.reply || t("helpSorry"), ai: r.ai });
+  help.msgs.push({ role: "assistant", content: (!isOffline(r) && r.reply) || t("helpSorry"), ai: r.ai });
   renderHelp();
 }
 
@@ -169,14 +196,15 @@ $("#help-fab").addEventListener("click", () => { help.open = !help.open; renderH
 $("#help-close").addEventListener("click", () => { help.open = false; renderHelp(); });
 $("#help-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  const v = $("#help-input").value; $("#help-input").value = "";
+  const input = $<HTMLInputElement>("#help-input");
+  const v = input.value; input.value = "";
   askHelp(v);
 });
 
 // ---------------------------------------------------------------------------
 // Capture component (shared by both modes)
 // ---------------------------------------------------------------------------
-function captureMarkup({ allowSwitch, l = "en" }) {
+function captureMarkup({ allowSwitch, l = "en" }: { allowSwitch: boolean; l?: Lang }): string {
   return `
   <div class="capture">
     <div class="cam-wrap">
@@ -198,25 +226,32 @@ function captureMarkup({ allowSwitch, l = "en" }) {
   </div>`;
 }
 
-/** Mounts the camera + liveness flow inside `root`. Calls onDone(result). */
-function mountCapture(root, { facing = "user", onDone, onCancel }) {
-  const video = $("video", root);
-  const canvas = $("canvas", root);
+interface CaptureOptions {
+  facing?: "user" | "environment";
+  onDone: (res: LivenessPass) => void;
+  onCancel?: () => void;
+}
+
+/** Mounts the camera + liveness flow inside `root`. Calls onDone(result). Returns a cleanup function. */
+function mountCapture(root: ParentNode, { facing = "user", onDone, onCancel }: CaptureOptions): () => void {
+  const video = $<HTMLVideoElement>("video", root);
+  const canvas = $<HTMLCanvasElement>("canvas", root);
   const promptText = $(".prompt-text", root);
   const promptIcon = $(".prompt-icon", root);
   const promptBox = $(".prompt", root);
   const steps = $(".steps", root);
   const note = $(".cap-note", root);
-  const startBtn = $('[data-act="start"]', root);
+  const startBtn = $<HTMLButtonElement>('[data-act="start"]', root);
   const abort = { aborted: false };
   let simulate = false;
   let running = false;
   let attempts = 0;
   let lastSpoken = "";
 
-  const setPrompt = (text, key) => {
+  const setPrompt = (text: string, key: PromptKind) => {
     promptText.textContent = text;
-    promptIcon.innerHTML = icon(key === "warn" ? "triangle-alert" : key === "done" ? "circle-check" : key === "hold" ? "camera" : CHALLENGE_ICONS[key] || "scan-face", { size: 24 });
+    const name = key === "warn" ? "triangle-alert" : key === "done" ? "circle-check" : key === "hold" ? "camera" : CHALLENGE_ICONS[key] || "scan-face";
+    promptIcon.innerHTML = icon(name, { size: 24 });
     promptBox.dataset.kind = key;
     // Spoken prompts help elderly users who can't read the screen well.
     if (key !== "warn" && text !== lastSpoken && "speechSynthesis" in window && running) {
@@ -226,21 +261,21 @@ function mountCapture(root, { facing = "user", onDone, onCancel }) {
         const u = new SpeechSynthesisUtterance(text);
         u.rate = 0.9;
         speechSynthesis.speak(u);
-      } catch (_) {}
+      } catch { /* speech unavailable */ }
     }
   };
-  const setSteps = (i, list) => {
+  const setSteps = (i: number, list: LivenessPass["challenges"]) => {
     steps.innerHTML = list.map((c, k) =>
       `<li class="${k < i ? "done" : k === i ? "active" : ""}">${icon(k < i ? "check" : CHALLENGE_ICONS[c], { size: 16 })}<span>${esc(PROMPTS[lang][c].replace(/…$/, ""))}</span></li>`
     ).join("");
   };
 
-  async function boot() {
+  async function boot(): Promise<void> {
     try {
       await startCamera(video, facing);
       canvas.classList.toggle("mirrored", facing === "user");
     } catch (e) {
-      note.textContent = `Camera unavailable (${e.message}). Running in simulated mode.`;
+      note.textContent = `Camera unavailable (${e instanceof Error ? e.message : e}). Running in simulated mode.`;
       simulate = true;
     }
     const ok = await loadModels();
@@ -264,7 +299,7 @@ function mountCapture(root, { facing = "user", onDone, onCancel }) {
     if (abort.aborted) return;
     if (!res.ok) {
       setPrompt(res.reason, "warn");
-      startBtn.textContent = startBtn.dataset.retry;
+      startBtn.textContent = startBtn.dataset.retry ?? "";
       startBtn.disabled = false;
       return;
     }
@@ -274,26 +309,26 @@ function mountCapture(root, { facing = "user", onDone, onCancel }) {
   });
 
   $('[data-act="cancel"]', root).addEventListener("click", () => onCancel?.());
-  $('[data-act="switch"]', root)?.addEventListener("click", async () => {
+  $opt('[data-act="switch"]', root)?.addEventListener("click", async () => {
     if (running) return;
     stopCamera(video);
     facing = facing === "user" ? "environment" : "user";
     try {
       await startCamera(video, facing);
       canvas.classList.toggle("mirrored", facing === "user");
-    } catch (e) { note.textContent = `Couldn’t switch camera: ${e.message}`; }
+    } catch (e) { note.textContent = `Couldn’t switch camera: ${e instanceof Error ? e.message : e}`; }
   });
 
   boot();
   return () => {
     abort.aborted = true;
     stopCamera(video);
-    try { speechSynthesis.cancel(); } catch (_) {}
+    try { speechSynthesis.cancel(); } catch { /* speech unavailable */ }
   };
 }
 
 /** Compare against the enrolled reference face, or enroll on first use. */
-function faceDecision(pensionerId, res) {
+function faceDecision(pensionerId: string, res: LivenessPass): FaceDecision {
   if (res.simulated || !res.descriptor) {
     return { verdict: "pass", label: "Face match not evaluated (simulated mode)", score: null, enrolled: false };
   }
@@ -309,18 +344,20 @@ function faceDecision(pensionerId, res) {
     : { verdict: "fail", label: `Does not match registered face (${score}% similarity)`, score, distance: d };
 }
 
+type RiskExtra = { channel: "self" } | { channel: "agent"; gps: Gps; idDocument: IdDocumentStatus };
+
 /** Build the context the server turns into risk signals (no images, no ID numbers). */
-function riskContext(p, res, face, extra = {}) {
+function riskContext(p: Pensioner, res: LivenessPass, face: FaceDecision, extra: RiskExtra): RiskContext {
   const s = store.statusOf(p);
-  const ctx = {
+  const ctx: RiskContext = {
     channel: extra.channel,
-    pensioner: { age: age(p.dob), statusBefore: s.code, daysSinceLast: Math.round((Date.now() - s.last) / DAY) },
+    pensioner: { age: age(p.dob), statusBefore: s.code, daysSinceLast: Math.round((Date.now() - s.last.getTime()) / DAY) },
     face: { verdict: face.verdict, score: face.score, enrolledNow: !!face.enrolled },
     history: { priorFaceFailures: store.faceFailures(p.id) },
     liveness: { simulated: !!res.simulated, attempts: res.attempts || 1 },
     localHour: new Date().getHours(),
   };
-  if (extra.channel === "agent") {
+  if (extra.channel === "agent" && session.agent) {
     const a = session.agent;
     const counts = store.agentCounts(a.id);
     ctx.agent = { lastHour: counts.lastHour, today: counts.today, branchLat: a.lat, branchLng: a.lng, isField: a.id.startsWith("FA-") };
@@ -330,9 +367,9 @@ function riskContext(p, res, face, extra = {}) {
   return ctx;
 }
 
-function riskCardMarkup(r) {
+function riskCardMarkup(r: Risk): string {
   if (!r) return `<div class="risk-card loading"><span class="spinner" aria-hidden="true"></span> CAIMEx is reviewing this verification for fraud signals…</div>`;
-  if (r.offline) return `<div class="risk-card">${aiTag(r.ai)} Risk review unavailable. This verification will go to human review.</div>`;
+  if (isOffline(r)) return `<div class="risk-card">${aiTag(r.ai)} Risk review unavailable. This verification will go to human review.</div>`;
   return `
   <div class="risk-card risk-${esc(r.risk_level)}">
     <div class="risk-head">
@@ -346,7 +383,9 @@ function riskCardMarkup(r) {
   </div>`;
 }
 
-function buildRecord(p, res, face, extra) {
+type RecordExtra = Pick<VerificationRecord, "channel" | "risk" | "review"> & Partial<Pick<VerificationRecord, "agent" | "gps" | "idCheck">>;
+
+function buildRecord(p: Pensioner, res: LivenessPass, face: FaceDecision, extra: RecordExtra): VerificationRecord {
   const ts = new Date();
   return {
     ref: store.newRef(),
@@ -364,23 +403,28 @@ function buildRecord(p, res, face, extra) {
   };
 }
 
-function reviewFromRisk(r) {
-  const needsHuman = !r || r.offline || r.recommended_action !== "approve";
+function reviewFromRisk(r: Risk): Review {
+  const s = scored(r);
+  const needsHuman = !s || s.recommended_action !== "approve";
   return { status: needsHuman ? "pending" : "auto_approved" };
 }
 
 /** Face result for the pensioner: no similarity percentage (confusing, and a hint to fraudsters). */
-function faceText(face, l) {
+function faceText(face: FaceDecision, l: Lang): string {
   if (l === "en" && face.verdict !== "pass") return face.label;
   return translate(l, face.enrolled ? "faceEnrolled" : face.score == null ? "faceNotChecked" : "faceMatch");
 }
 
+const livenessIcons = (rec: Pick<VerificationRecord, "challenges">) =>
+  rec.challenges.filter((c) => c !== "center").map((c) => icon(CHALLENGE_ICONS[c], { size: 16, cls: "muted" })).join("");
+
 /** l: "en" with full detail for agents; the pensioner's language for their own badge. */
-function badgeMarkup(p, rec, l = "en", { agentView = true } = {}) {
-  const tr = (k) => esc(translate(l, k));
-  const who = rec.channel === "agent" ? `Agent ${esc(rec.agent.id)} · ${esc(rec.agent.branch)}` : tr("selfChannel");
+function badgeMarkup(p: Pensioner, rec: VerificationRecord, l: Lang = "en", { agentView = true } = {}): string {
+  const tr = (k: StringKey) => esc(translate(l, k));
+  const who = rec.channel === "agent" && rec.agent ? `Agent ${esc(rec.agent.id)} · ${esc(rec.agent.branch)}` : tr("selfChannel");
   const pending = rec.review?.status === "pending";
   const rejected = rec.review?.status === "rejected";
+  const risk = scored(rec.risk);
   return `
   <article class="badge ${pending ? "badge-pending" : ""} ${rejected ? "badge-rejected" : ""}" aria-label="Proof of life record">
     <div class="badge-top">
@@ -397,18 +441,18 @@ function badgeMarkup(p, rec, l = "en", { agentView = true } = {}) {
         <dt>${tr("verified")}</dt><dd>${fmtTime(rec.timestamp)}</dd>
         <dt>${tr("validUntil")}</dt><dd>${pending ? tr("afterReview") : rejected ? "—" : fmtDate(rec.validUntil)}</dd>
         <dt>${tr("channel")}</dt><dd>${who}</dd>
-        <dt>${tr("liveness")}</dt><dd class="with-icon">${rec.challenges.filter((c) => c !== "center").map((c) => icon(CHALLENGE_ICONS[c], { size: 16, cls: "muted" })).join("")} ${rec.simulated ? "(simulated)" : tr("passed")}</dd>
+        <dt>${tr("liveness")}</dt><dd class="with-icon">${livenessIcons(rec)} ${rec.simulated ? "(simulated)" : tr("passed")}</dd>
         <dt>${tr("face")}</dt><dd>${esc(agentView ? rec.face.label : faceText(rec.face, l))}</dd>
         ${agentView && rec.idCheck ? `<dt>ID card</dt><dd class="with-icon">${idVerdict(rec.idCheck)}</dd>` : ""}
-        ${agentView && rec.risk && !rec.risk.offline ? `<dt>Risk</dt><dd>${riskPill(rec.risk.risk_level)}</dd>` : ""}
+        ${agentView && risk ? `<dt>Risk</dt><dd>${riskPill(risk.risk_level)}</dd>` : ""}
       </dl>
       <div class="qr" aria-label="QR code for verification reference"></div>
     </div>
   </article>`;
 }
 
-function renderQr(root, rec) {
-  const el = $(".qr", root);
+function renderQr(root: ParentNode, rec: VerificationRecord): void {
+  const el = $opt(".qr", root);
   if (!el) return;
   const url = `${location.origin}${location.pathname}#/verify/${rec.ref}`;
   if (window.QRCode) new window.QRCode(el, { text: url, width: 112, height: 112, correctLevel: window.QRCode.CorrectLevel.M });
@@ -418,7 +462,7 @@ function renderQr(root, rec) {
 // ---------------------------------------------------------------------------
 // Home
 // ---------------------------------------------------------------------------
-function viewHome() {
+function viewHome(): void {
   setHelpContext(null);
   setView(`
   <section class="hero">
@@ -448,7 +492,7 @@ function viewHome() {
 // ---------------------------------------------------------------------------
 // Mode 1: Pensioner self-service
 // ---------------------------------------------------------------------------
-function viewSelf() {
+function viewSelf(): void {
   setHelpContext(null);
   setView(`
   <section class="panel narrow">
@@ -468,12 +512,13 @@ function viewSelf() {
       <ul>${PENSIONERS.map((p) => `<li><button type="button" class="linklike mono" data-fill="${esc(p.id)}">${esc(p.id)}</button> · ${esc(p.district)}</li>`).join("")}</ul>
     </details>
     ${secureNote(t("secureId"))}
-  </section>`, () => { const typed = $("#pid")?.value; viewSelf(); if (typed) $("#pid").value = typed; });
+  </section>`, () => { const typed = $opt<HTMLInputElement>("#pid")?.value; viewSelf(); if (typed) $<HTMLInputElement>("#pid").value = typed; });
 
-  app.querySelectorAll("[data-fill]").forEach((b) => b.addEventListener("click", () => { $("#pid").value = b.dataset.fill; }));
+  const pid = $<HTMLInputElement>("#pid");
+  $all("[data-fill]", app).forEach((b) => b.addEventListener("click", () => { pid.value = b.dataset.fill ?? ""; }));
   $("#idform").addEventListener("submit", (e) => {
     e.preventDefault();
-    const p = store.findPensioner($("#pid").value);
+    const p = store.findPensioner(pid.value);
     if (!p) {
       const err = $("#iderr");
       err.textContent = t("idNotFound");
@@ -484,7 +529,7 @@ function viewSelf() {
   });
 }
 
-function viewSelfConfirm(p) {
+function viewSelfConfirm(p: Pensioner): void {
   setHelpContext(p);
   const s = store.statusOf(p);
   setView(`
@@ -523,11 +568,13 @@ function viewSelfConfirm(p) {
     </div>
     ${secureNote()}
   </section>`, () => viewSelfConfirm(p));
-  $("#consent").addEventListener("change", (e) => { $("#go").disabled = !e.target.checked; });
-  $("#go").addEventListener("click", () => viewSelfCapture(p));
+  const consent = $<HTMLInputElement>("#consent");
+  const go = $<HTMLButtonElement>("#go");
+  consent.addEventListener("change", () => { go.disabled = !consent.checked; });
+  go.addEventListener("click", () => viewSelfCapture(p));
 }
 
-function viewSelfCapture(p) {
+function viewSelfCapture(p: Pensioner): void {
   setView(`
   <section class="panel narrow">
     ${stepHeader(3, 3)}
@@ -550,12 +597,12 @@ function viewSelfCapture(p) {
   });
 }
 
-function viewSelfDone(p, rec, sendSms = true) {
+function viewSelfDone(p: Pensioner, rec: VerificationRecord, sendSms = true): void {
   const pending = rec.review.status === "pending";
   setView(`
   <section class="panel narrow center-text">
     ${resultIcon(pending ? "pending" : "ok")}
-    <h1>${esc(t(pending ? "thanksTitle" : "verifiedTitle", { name: p.name.split(" ")[0] }))}</h1>
+    <h1>${esc(t(pending ? "thanksTitle" : "verifiedTitle", { name: firstName(p.name) }))}</h1>
     <p class="lead">${esc(t(pending ? "pendingLead" : "okLead"))} ${esc(t("smsSent", { phone: maskPhone(p.phone) }))}</p>
     ${badgeMarkup(p, rec, lang, { agentView: false })}
     <div class="row center">
@@ -567,11 +614,11 @@ function viewSelfDone(p, rec, sendSms = true) {
   if (sendSms) setTimeout(() => sendConfirmationSms(p, rec), 600);
 }
 
-function viewFail(p, face, back) {
+function viewFail(p: Pensioner, face: FaceDecision, back: string): void {
   const agent = back.startsWith("#/agent");
   // Agents see the similarity score; pensioners get plain advice (a % confuses them and coaches fraudsters).
-  const l = agent ? "en" : lang;
-  const tr = (k) => esc(translate(l, k));
+  const l: Lang = agent ? "en" : lang;
+  const tr = (k: StringKey) => esc(translate(l, k));
   setView(`
   <section class="panel narrow center-text">
     ${resultIcon("warn")}
@@ -589,12 +636,12 @@ function viewFail(p, face, back) {
 // ---------------------------------------------------------------------------
 // Mode 2: Agent
 // ---------------------------------------------------------------------------
-function requireAgent() {
-  if (!session.agent) { viewAgentLogin(); return false; }
-  return true;
+function requireAgent(): AgentSession | null {
+  if (!session.agent) viewAgentLogin();
+  return session.agent;
 }
 
-function viewAgentLogin() {
+function viewAgentLogin(): void {
   setView(`
   <section class="panel narrow">
     <h1>Agent login</h1>
@@ -610,24 +657,27 @@ function viewAgentLogin() {
       <ul>${AGENTS.map((a) => `<li><button type="button" class="linklike mono" data-fill="${esc(a.id)}">${esc(a.id)}</button> · ${esc(a.name)}, ${esc(a.branch)}</li>`).join("")}</ul>
     </details>
   </section>`);
-  app.querySelectorAll("[data-fill]").forEach((b) => b.addEventListener("click", () => { $("#aid").value = b.dataset.fill; $("#apin").value = "1234"; }));
+  const aid = $<HTMLInputElement>("#aid");
+  const apin = $<HTMLInputElement>("#apin");
+  $all("[data-fill]", app).forEach((b) => b.addEventListener("click", () => { aid.value = b.dataset.fill ?? ""; apin.value = "1234"; }));
   $("#login").addEventListener("submit", (e) => {
     e.preventDefault();
-    const id = $("#aid").value.trim().toUpperCase();
-    const a = AGENTS.find((x) => x.id === id && x.pin === $("#apin").value);
+    const id = aid.value.trim().toUpperCase();
+    const a = AGENTS.find((x) => x.id === id && x.pin === apin.value);
     if (!a) { const el = $("#lerr"); el.textContent = "Wrong agent ID or PIN."; el.hidden = false; return; }
     session.agent = { id: a.id, name: a.name, branch: a.branch, lat: a.lat, lng: a.lng };
-    try { sessionStorage.setItem("lifecheck.agent", JSON.stringify(session.agent)); } catch (_) {}
+    try { sessionStorage.setItem("lifecheck.agent", JSON.stringify(session.agent)); } catch { /* storage blocked */ }
     viewAgentHome();
   });
 }
 
-function viewAgentHome(query = "") {
-  if (!requireAgent()) return;
+function viewAgentHome(query = ""): void {
+  const a = requireAgent();
+  if (!a) return;
   setHelpContext(null);
-  const a = session.agent;
   const recent = store.allVerifications().slice(0, 8);
   const queue = store.pendingReviews();
+  const channelLabel = (v: VerificationRecord) => (v.channel === "agent" && v.agent ? `Agent ${esc(v.agent.id)}` : "Self-service");
   setView(`
   <section class="panel">
     <div class="agent-bar">
@@ -648,9 +698,9 @@ function viewAgentHome(query = "") {
     ${queue.length ? `<ul class="queue">${queue.map((v) => `
       <li class="queue-item">
         <div class="queue-main">
-          <strong>${esc(v.pensionerName)}</strong> ${v.risk && !v.risk.offline ? riskPill(v.risk.risk_level) : riskPill("")}
-          <div class="muted small">${esc(v.ref)} · ${fmtTime(v.timestamp)} · ${v.channel === "agent" ? `Agent ${esc(v.agent.id)}` : "Self-service"}</div>
-          ${v.risk?.reviewer_summary ? `<p class="small">${esc(v.risk.reviewer_summary)}</p>` : ""}
+          <strong>${esc(v.pensionerName)}</strong> ${riskPill(scored(v.risk)?.risk_level ?? "")}
+          <div class="muted small">${esc(v.ref)} · ${fmtTime(v.timestamp)} · ${channelLabel(v)}</div>
+          ${scored(v.risk)?.reviewer_summary ? `<p class="small">${esc(scored(v.risk)?.reviewer_summary)}</p>` : ""}
         </div>
         <div class="queue-actions">
           <a class="btn btn-sm" href="#/verify/${esc(v.ref)}">Details</a>
@@ -667,8 +717,8 @@ function viewAgentHome(query = "") {
         <td class="mono"><a href="#/verify/${esc(r.ref)}">${esc(r.ref)}</a></td>
         <td>${esc(r.pensionerName)}</td>
         <td>${fmtTime(r.timestamp)}</td>
-        <td>${r.channel === "agent" ? `Agent ${esc(r.agent.id)}` : "Self-service"}</td>
-        <td>${r.risk && !r.risk.offline ? riskPill(r.risk.risk_level) : "—"}</td>
+        <td>${channelLabel(r)}</td>
+        <td>${scored(r.risk) ? riskPill(scored(r.risk)!.risk_level) : "—"}</td>
         <td>${esc((r.review?.status || "").replace("_", " "))}</td></tr>`).join("")}
     </tbody></table>` : `<p class="muted">No verifications yet in this demo.</p>`}
   </section>
@@ -679,38 +729,42 @@ function viewAgentHome(query = "") {
     <div id="ailog"><span class="spinner"></span></div>
   </section>`);
 
+  const q = $<HTMLInputElement>("#q");
   const renderResults = () => {
-    const list = store.searchPensioners($("#q").value);
+    const list = store.searchPensioners(q.value);
     $("#results").innerHTML = list.length ? list.map((p) => `
       <li><button class="result" data-id="${esc(p.id)}">
         <span class="avatar sm">${esc(initials(p.name))}</span>
         <span class="result-main"><strong>${esc(p.name)}</strong><span class="mono muted">${esc(p.id)} · ${esc(p.pensionNo)}</span></span>
         ${statusPill(p)}
-      </button></li>`).join("") : `<li class="muted">No pensioner matches “${esc($("#q").value)}”.</li>`;
-    app.querySelectorAll(".result").forEach((b) => b.addEventListener("click", () => viewAgentPensioner(store.findPensioner(b.dataset.id))));
+      </button></li>`).join("") : `<li class="muted">No pensioner matches “${esc(q.value)}”.</li>`;
+    $all(".result", app).forEach((b) => b.addEventListener("click", () => {
+      const p = store.findPensioner(b.dataset.id ?? "");
+      if (p) viewAgentPensioner(p);
+    }));
   };
-  $("#q").addEventListener("input", renderResults);
+  q.addEventListener("input", renderResults);
   renderResults();
 
-  const decide = (ref, status) => {
+  const decide = (ref: string, status: Review["status"]) => {
     store.updateVerification(ref, { review: { status, by: a.id, at: new Date().toISOString() } });
-    viewAgentHome($("#q").value);
+    viewAgentHome(q.value);
   };
-  app.querySelectorAll("[data-approve]").forEach((b) => b.addEventListener("click", () => decide(b.dataset.approve, "approved")));
-  app.querySelectorAll("[data-reject]").forEach((b) => b.addEventListener("click", () => {
-    if (confirm("Reject this proof of life? The pensioner will be asked to visit a branch.")) decide(b.dataset.reject, "rejected");
+  $all("[data-approve]", app).forEach((b) => b.addEventListener("click", () => decide(b.dataset.approve ?? "", "approved")));
+  $all("[data-reject]", app).forEach((b) => b.addEventListener("click", () => {
+    if (confirm("Reject this proof of life? The pensioner will be asked to visit a branch.")) decide(b.dataset.reject ?? "", "rejected");
   }));
 
   $("#logout").addEventListener("click", () => {
     session.agent = null;
-    try { sessionStorage.removeItem("lifecheck.agent"); } catch (_) {}
+    try { sessionStorage.removeItem("lifecheck.agent"); } catch { /* storage blocked */ }
     viewAgentLogin();
   });
 
   ai.aiLog().then((r) => {
-    const el = $("#ailog");
+    const el = $opt("#ailog");
     if (!el) return;
-    if (r.offline) { el.innerHTML = `<p class="muted">Server unreachable. Start it with <code>npm start</code>.</p>`; return; }
+    if (isOffline(r)) { el.innerHTML = `<p class="muted">Server unreachable. Start it with <code>npm start</code>.</p>`; return; }
     el.innerHTML = r.events.length ? `<table class="log"><thead><tr><th>Time</th><th>Task</th><th>Model</th><th>Latency</th><th>Outcome</th></tr></thead><tbody>
       ${r.events.slice(0, 12).map((e) => `<tr><td>${new Date(e.at).toLocaleTimeString("en-GB")}</td><td>${esc(e.task)}</td><td class="mono">${esc(e.model || "—")}</td>
       <td>${e.latencyMs != null ? `${e.latencyMs} ms` : "—"}</td><td><span class="outcome outcome-${esc(e.outcome)}">${esc(e.outcome)}</span>${e.note ? ` <small class="muted">${esc(e.note.slice(0, 80))}</small>` : ""}</td></tr>`).join("")}
@@ -718,7 +772,8 @@ function viewAgentHome(query = "") {
   });
 }
 
-const ID_VERDICT = {
+type IdShown = IdVerdict | IdDocumentStatus;
+const ID_VERDICT: Record<IdShown, string> = {
   match: "Card matches the record",
   mismatch: "Card does NOT match the record",
   unreadable: "Card could not be fully read",
@@ -726,18 +781,18 @@ const ID_VERDICT = {
   ai_unavailable: "Automatic reading unavailable",
   manual: "Checked by hand by the agent",
 };
-const ID_VERDICT_ICON = { match: ["circle-check", "tone-ok"], mismatch: ["circle-x", "tone-bad"], unreadable: ["triangle-alert", "tone-warn"], needs_original: ["triangle-alert", "tone-warn"], ai_unavailable: ["rotate-ccw", "tone-warn"], manual: ["user-check", "tone-ok"] };
-function idVerdict(v) {
+const ID_VERDICT_ICON: Record<IdShown, [string, string]> = { match: ["circle-check", "tone-ok"], mismatch: ["circle-x", "tone-bad"], unreadable: ["triangle-alert", "tone-warn"], needs_original: ["triangle-alert", "tone-warn"], ai_unavailable: ["rotate-ccw", "tone-warn"], manual: ["user-check", "tone-ok"] };
+function idVerdict(v: IdShown): string {
   const [name, cls] = ID_VERDICT_ICON[v] || ["info", "muted"];
   return `${icon(name, { size: 18, cls })}<span>${esc(ID_VERDICT[v] || v)}</span>`;
 }
 
-function viewAgentPensioner(p) {
+function viewAgentPensioner(p: Pensioner): void {
   if (!requireAgent()) return;
   const s = store.statusOf(p);
-  const st = { idResult: null, busy: false };
-  // Shown next to what CAIMEx read from the card; keys match the server's check names (server/logic.js).
-  const recordValue = { "ID number": maskId(p.id), "Name": p.name, "Date of birth": p.dob };
+  const st: { idResult: IdCheckResponse | null; busy: boolean } = { idResult: null, busy: false };
+  // Shown next to what CAIMEx read from the card; keys match the server's check names (server/logic.ts).
+  const recordValue: Record<string, string> = { "ID number": maskId(p.id), "Name": p.name, "Date of birth": p.dob };
   setView(`
   <section class="panel narrow">
     <button class="btn btn-ghost btn-sm back-link" id="back">${icon("arrow-left", { size: 18 })} Back to search</button>
@@ -772,8 +827,11 @@ function viewAgentPensioner(p) {
     <button class="btn btn-primary btn-lg" id="cap" disabled>Capture live face</button>
   </section>`);
 
+  const manual = $<HTMLInputElement>("#manual");
+  const cap = $<HTMLButtonElement>("#cap");
+
   const renderId = () => {
-    const el = $("#idres");
+    const el = $opt("#idres");
     if (!el) return; // agent left this screen while CAIMEx was still reading
     const r = st.idResult;
     if (st.busy) { el.innerHTML = `<div class="risk-card loading"><span class="spinner"></span> CAIMEx is reading the card…</div>`; return; }
@@ -791,40 +849,40 @@ function viewAgentPensioner(p) {
     $("#manual-text").textContent = r.verdict === "mismatch"
       ? "Override: I checked the original card by hand and I am sure it is this pensioner. (Sent to human review.)"
       : "I checked the original ID card by hand and it matches this record.";
-    $("#cap").disabled = !(ok || $("#manual").checked);
+    cap.disabled = !(ok || manual.checked);
   };
 
-  const runCheck = async (dataUrl, demo = false) => {
+  const runCheck = async (dataUrl: string, demo = false) => {
     st.busy = true; st.idResult = null; renderId();
-    $("#cap").disabled = true;
+    cap.disabled = true;
     const r = await ai.idCheck(dataUrl, { id: p.id, name: p.name, dob: p.dob }, demo);
     st.busy = false;
-    st.idResult = r.offline ? { verdict: "ai_unavailable", checks: [], warnings: ["Server unreachable. Check the card by hand."], ai: r.ai } : r;
-    $("#manual").checked = false;
+    st.idResult = isOffline(r) ? { verdict: "ai_unavailable", checks: [], warnings: ["Server unreachable. Check the card by hand."], ai: r.ai } : r;
+    manual.checked = false;
     renderId();
   };
 
-  $("#idfile").addEventListener("change", async (e) => {
-    const f = e.target.files?.[0];
+  $<HTMLInputElement>("#idfile").addEventListener("change", async (e) => {
+    const f = (e.target as HTMLInputElement).files?.[0];
     if (f) runCheck(await ai.toJpeg(f));
   });
   $("#demo-ok").addEventListener("click", async () => runCheck(await ai.toJpeg(ai.demoIdCard(p)), true));
   $("#demo-bad").addEventListener("click", async () => {
-    const other = PENSIONERS.find((x) => x.id !== p.id);
+    const other = PENSIONERS.find((x) => x.id !== p.id) ?? p;
     runCheck(await ai.toJpeg(ai.demoIdCard(other)), true);
   });
-  $("#manual").addEventListener("change", (e) => { $("#cap").disabled = !e.target.checked && st.idResult?.verdict !== "match"; });
+  manual.addEventListener("change", () => { cap.disabled = !manual.checked && st.idResult?.verdict !== "match"; });
   $("#back").addEventListener("click", () => viewAgentHome());
-  $("#cap").addEventListener("click", () => {
+  cap.addEventListener("click", () => {
     const v = st.idResult?.verdict;
-    const idDocument = v === "match" ? "match" : v === "mismatch" ? "mismatch" : "manual";
+    const idDocument: IdDocumentStatus = v === "match" ? "match" : v === "mismatch" ? "mismatch" : "manual";
     viewAgentCapture(p, idDocument);
   });
 }
 
-function getGps(agent) {
+function getGps(agent: AgentSession): Promise<Gps> {
   return new Promise((resolve) => {
-    const fallback = (why) => resolve({ lat: agent.lat, lng: agent.lng, accuracy: null, source: `Branch location (${why})` });
+    const fallback = (why: string) => resolve({ lat: agent.lat, lng: agent.lng, accuracy: null, source: `Branch location (${why})` });
     if (!navigator.geolocation) return fallback("GPS unavailable");
     navigator.geolocation.getCurrentPosition(
       (pos) => resolve({ lat: +pos.coords.latitude.toFixed(5), lng: +pos.coords.longitude.toFixed(5), accuracy: Math.round(pos.coords.accuracy), source: "Device GPS" }),
@@ -834,9 +892,10 @@ function getGps(agent) {
   });
 }
 
-function viewAgentCapture(p, idDocument) {
-  if (!requireAgent()) return;
-  const gpsPromise = getGps(session.agent); // start early so it's ready by the end of capture
+function viewAgentCapture(p: Pensioner, idDocument: IdDocumentStatus): void {
+  const a = requireAgent();
+  if (!a) return;
+  const gpsPromise = getGps(a); // start early so it's ready by the end of capture
   setView(`
   <section class="panel narrow">
     <p class="step-label">Agent-assisted capture · ${esc(p.name)}</p>
@@ -850,17 +909,18 @@ function viewAgentCapture(p, idDocument) {
     onDone: async (res) => {
       const face = faceDecision(p.id, res);
       if (face.verdict === "fail") { store.recordFaceFailure(p.id); return viewFail(p, face, "#/agent"); }
-      app.querySelector(".prompt-text").textContent = "Attaching agent ID and location…";
+      $(".prompt-text", app).textContent = "Attaching agent ID and location…";
       const gps = await gpsPromise;
       viewAgentReview(p, res, face, gps, idDocument);
     },
   });
 }
 
-function viewAgentReview(p, res, face, gps, idDocument) {
-  const a = session.agent;
+function viewAgentReview(p: Pensioner, res: LivenessPass, face: FaceDecision, gps: Gps, idDocument: IdDocumentStatus): void {
+  const a = requireAgent();
+  if (!a) return;
   const mapUrl = `https://www.openstreetmap.org/?mlat=${gps.lat}&mlon=${gps.lng}#map=16/${gps.lat}/${gps.lng}`;
-  let risk = null;
+  let risk: Risk = null;
   setView(`
   <section class="panel narrow">
     <h1>Review and submit</h1>
@@ -869,7 +929,7 @@ function viewAgentReview(p, res, face, gps, idDocument) {
       <dl class="kv">
         <dt>Pensioner</dt><dd>${esc(p.name)} <span class="mono muted">${esc(p.id)}</span></dd>
         <dt>ID card</dt><dd class="with-icon">${idVerdict(idDocument)}</dd>
-        <dt>Liveness</dt><dd class="with-icon">${icon("circle-check", { size: 18, cls: "tone-ok" })} ${res.challenges.filter((c) => c !== "center").map((c) => icon(CHALLENGE_ICONS[c], { size: 16, cls: "muted" })).join("")} ${res.simulated ? "(simulated)" : "passed"}</dd>
+        <dt>Liveness</dt><dd class="with-icon">${icon("circle-check", { size: 18, cls: "tone-ok" })} ${livenessIcons(res)} ${res.simulated ? "(simulated)" : "passed"}</dd>
         <dt>Face</dt><dd class="with-icon">${face.verdict === "pass" ? icon("circle-check", { size: 18, cls: "tone-ok" }) : icon("circle-x", { size: 18, cls: "tone-bad" })} ${esc(face.label)}</dd>
         <dt>Agent ID</dt><dd class="mono">${esc(a.id)} · ${esc(a.name)}</dd>
         <dt>Branch</dt><dd>${esc(a.branch)}</dd>
@@ -889,9 +949,10 @@ function viewAgentReview(p, res, face, gps, idDocument) {
 
   ai.risk(riskContext(p, res, face, { channel: "agent", gps, idDocument })).then((r) => {
     risk = r;
-    if (!$("#risk")) return; // navigated away
-    $("#risk").innerHTML = riskCardMarkup(r);
-    const btn = $("#submit");
+    const box = $opt("#risk");
+    if (!box) return; // navigated away
+    box.innerHTML = riskCardMarkup(r);
+    const btn = $<HTMLButtonElement>("#submit");
     btn.disabled = false;
     if (reviewFromRisk(r).status === "pending") btn.textContent = "Submit for human review";
   });
@@ -909,7 +970,7 @@ function viewAgentReview(p, res, face, gps, idDocument) {
   });
 }
 
-function viewAgentDone(p, rec) {
+function viewAgentDone(p: Pensioner, rec: VerificationRecord): void {
   const pending = rec.review.status === "pending";
   setView(`
   <section class="panel narrow center-text">
@@ -932,20 +993,20 @@ function viewAgentDone(p, rec) {
 // ---------------------------------------------------------------------------
 // Verification lookup (QR target + review details)
 // ---------------------------------------------------------------------------
-function viewVerify(ref) {
+function viewVerify(ref: string): void {
   const rec = store.allVerifications().find((r) => r.ref === ref);
-  if (!rec) {
+  const p = rec && store.findPensioner(rec.pensionerId);
+  if (!rec || !p) {
     setView(`<section class="panel narrow center-text">${resultIcon("warn")}<h1>${esc(t("notFound"))}</h1><p class="muted mono">${esc(ref)}</p><a class="btn" href="#/">${esc(t("home"))}</a></section>`, () => viewVerify(ref));
     return;
   }
-  const p = store.findPensioner(rec.pensionerId);
   if (!session.agent) return viewVerifyPublic(p, rec);
   setView(`
   <section class="panel narrow">
     <p class="step-label">Verification lookup</p>
     ${badgeMarkup(p, rec)}
     ${rec.gps ? `<p class="muted">Captured at ${rec.gps.lat}, ${rec.gps.lng} (${esc(rec.gps.source)})</p>` : ""}
-    ${rec.review?.by ? `<p class="muted">Review: ${esc(rec.review.status)} by ${esc(rec.review.by)} on ${fmtTime(rec.review.at)}</p>` : ""}
+    ${rec.review?.by ? `<p class="muted">Review: ${esc(rec.review.status)} by ${esc(rec.review.by)} on ${fmtTime(rec.review.at ?? "")}</p>` : ""}
     ${rec.risk ? `<h2 class="h3">AI risk review</h2>${riskCardMarkup(rec.risk)}` : ""}
     <div class="row"><button class="btn btn-ghost" onclick="history.back()">${icon("arrow-left", { size: 18 })} Back</button></div>
   </section>`);
@@ -956,10 +1017,10 @@ function viewVerify(ref) {
  * What anyone scanning the QR code sees: enough to check the certificate is real
  * and current, and nothing more. No photo, GPS, agent, ID number or risk review.
  */
-function viewVerifyPublic(p, rec) {
+function viewVerifyPublic(p: Pensioner, rec: VerificationRecord): void {
   const st = rec.review?.status;
   const expired = new Date(rec.validUntil) < new Date();
-  const [kind, key, ico] = st === "pending" ? ["pending", "pvPending", "clock"]
+  const [kind, key, ico]: [ResultKind, StringKey, string] = st === "pending" ? ["pending", "pvPending", "clock"]
     : st === "rejected" ? ["warn", "pvRejected", "circle-x"]
     : expired ? ["warn", "pvExpired", "calendar-x"]
     : ["ok", "pvValid", "circle-check"];
@@ -982,17 +1043,17 @@ function viewVerifyPublic(p, rec) {
 // ---------------------------------------------------------------------------
 // Health badge, router, boot
 // ---------------------------------------------------------------------------
-async function refreshHealth() {
+async function refreshHealth(): Promise<void> {
   const el = $("#ai-status");
   const h = await ai.health();
-  if (h.offline) { el.textContent = "AI: server offline"; el.dataset.state = "off"; return; }
+  if (isOffline(h)) { el.textContent = "AI: server offline"; el.dataset.state = "off"; return; }
   if (h.caimex.configured && h.caimex.reachable) { el.textContent = `AI: CAIMEx connected · ${h.models.text[0]}`; el.dataset.state = "on"; }
   else { el.textContent = `AI: rules fallback (${h.caimex.configured ? h.caimex.reason : "no API key"})`; el.dataset.state = "fallback"; }
 }
 
-function route() {
+function route(): void {
   const h = location.hash.replace(/^#/, "") || "/";
-  document.querySelectorAll(".modes a").forEach((el) => el.classList.toggle("active", h.startsWith(`/${el.dataset.mode}`)));
+  $all(".modes a").forEach((el) => el.classList.toggle("active", h.startsWith(`/${el.dataset.mode}`)));
   // Help assistant is for pensioners: show on home + self-service.
   $("#help-fab").hidden = h.startsWith("/agent");
   if (h.startsWith("/agent")) { help.open = false; renderHelp(); }
@@ -1005,21 +1066,21 @@ function route() {
 window.addEventListener("hashchange", route);
 
 /** Text that lives in index.html rather than in a view. */
-function applyStaticText() {
+function applyStaticText(): void {
   document.documentElement.lang = lang;
   $("#lang-label").textContent = t("language");
   $(".help-fab-label").textContent = t("helpLabel");
   $(".help-head strong").textContent = t("helperTitle");
-  $("#help-input").placeholder = t("helpPlaceholder");
+  $<HTMLInputElement>("#help-input").placeholder = t("helpPlaceholder");
   $("#help-form button").textContent = t("send");
   $(".help-note").textContent = t("helpNote");
 }
 
-const langSel = $("#lang");
+const langSel = $<HTMLSelectElement>("#lang");
 langSel.value = lang;
 langSel.addEventListener("change", () => {
-  lang = langSel.value;
-  try { localStorage.setItem("lifecheck.lang", lang); } catch (_) {}
+  lang = asLang(langSel.value);
+  try { localStorage.setItem("lifecheck.lang", lang); } catch { /* storage blocked */ }
   applyStaticText();
   renderHelp();
   rerender?.(); // redraw the current pensioner screen; the camera screen picks it up on the next try

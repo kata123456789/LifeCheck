@@ -17,7 +17,7 @@ Econet's **CAIMEx** gateway does four jobs: reading ID cards, reviewing fraud ri
 
 ## How we built it
 
-LifeCheck is a Node server with **no npm dependencies** and a static web frontend.
+LifeCheck is written in **TypeScript** end to end: a Node server with **no runtime npm dependencies** and a web frontend with no build step. Node runs the server's TypeScript directly, the server strips types from the browser modules as it serves them, and one shared file defines every API request and response, so the browser and server can't drift apart. Everything passes a `strict` type check.
 
 **Face checks run on the device.** We used `face-api.js` for face detection, landmarks and 128-dimension face descriptors, and wrote our own liveness challenge engine on top of it. No face image is ever sent to the AI.
 
@@ -95,7 +95,7 @@ Every CAIMEx call is logged with task, model, latency and outcome, but no payloa
 - **It's private by design.** Faces never leave the phone, the risk model sees only derived signals, ID photos are read and then thrown away, and anyone who scans the QR badge sees only masked details.
 - **The AI is accountable.** Every risk reason must cite a real signal, the rule engine sets a floor the AI can't go below, humans review every case that isn't low risk, and the CAIMEx activity log shows every call without exposing personal data.
 - **It's for everyone, not just smartphone owners.** The pensioner flow (screens, spoken prompts, help and SMS) works in English, Shona and Ndebele, and agent mode covers pensioners without a phone.
-- **It's small and well tested.** The server has no npm dependencies, and 23 tests cover the validators, guardrails and a mock CAIMEx gateway that simulates outages, bad JSON and slow responses.
+- **It's small and well tested.** The server has no runtime npm dependencies, the code is strictly typed TypeScript, and 23 tests cover the validators, guardrails and a mock CAIMEx gateway that simulates outages, bad JSON and slow responses.
 
 ## What we learned
 

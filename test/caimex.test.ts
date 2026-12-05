@@ -2,22 +2,27 @@
 // fallback chain, JSON repair, reasoning-budget retry and the task deadline.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 
-let server, calls = [];
+let server: Server;
+let calls: string[] = [];
+
+interface MockReply { status: number; body: Record<string, unknown> }
+type Behaviour = (n: number, body: { max_tokens: number }) => MockReply | Promise<MockReply>;
 // Behaviour per model id
-const behaviour = {
+const behaviour: Record<string, Behaviour> = {
   "broken-model": () => ({ status: 500, body: { error: { message: "boom" } } }),
   "good-model": () => ok('{"risk_level":"low"}'),
   "sloppy-model": (n) => ok(n === 1 ? "Sure! {risk_level: low}" : '```json\n{"risk_level":"low"}\n```'),
   "thinker-model": (n, body) => (body.max_tokens < 2000 ? ok("", "length") : ok('{"risk_level":"low"}')),
-  "slow-model": () => new Promise((r) => setTimeout(() => r(ok('{"risk_level":"low"}')), 3000)),
+  "slow-model": () => new Promise<MockReply>((r) => setTimeout(() => r(ok('{"risk_level":"low"}')), 3000)),
 };
-function ok(content, finish = "stop") {
+function ok(content: string, finish = "stop"): MockReply {
   return { status: 200, body: { model: "x", choices: [{ message: { content }, finish_reason: finish }], usage: {} } };
 }
 
-let caimex;
+let caimex: typeof import("../server/caimex.ts");
 before(async () => {
   server = createServer(async (req, res) => {
     let raw = ""; for await (const c of req) raw += c;
@@ -28,17 +33,17 @@ before(async () => {
     res.writeHead(r.status, { "content-type": "application/json" });
     res.end(JSON.stringify({ ...r.body, model: body.model }));
   });
-  await new Promise((r) => server.listen(0, r));
-  process.env.CAIMEX_API_BASE_URL = `http://127.0.0.1:${server.address().port}/v1`;
+  await new Promise<void>((r) => server.listen(0, r));
+  process.env.CAIMEX_API_BASE_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
   process.env.CAIMEX_API_KEY = "test";
   process.env.CAIMEX_TIMEOUT_MS = "2000";
   process.env.CAIMEX_REASONING_BUDGET = "1000";
-  caimex = await import("../server/caimex.js?mock"); // fresh module with mock config
+  caimex = await import("../server/caimex.ts?mock" as "../server/caimex.ts"); // fresh module with mock config
 });
 after(() => server.close());
 
-const validate = (o) => (["low", "medium", "high"].includes(o.risk_level) ? [] : ["risk_level invalid"]);
-const run = (models, extra = {}) => caimex.chatJson({ task: "t", models, messages: [{ role: "user", content: "x" }], validate, maxTokens: 100, ...extra });
+const validate = (o: Record<string, unknown>) => (["low", "medium", "high"].includes(o.risk_level as string) ? [] : ["risk_level invalid"]);
+const run = (models: string[], extra: { deadlineMs?: number } = {}) => caimex.chatJson<{ risk_level: string }>({ task: "t", models, messages: [{ role: "user", content: "x" }], validate, maxTokens: 100, ...extra });
 
 test("falls back to the next model when one fails", async () => {
   calls = [];

@@ -10,6 +10,9 @@
 //  4. Data minimisation: no face images and no full ID numbers are sent to the
 //     text models; risk review sees derived signals only.
 
+import type { Lang, RiskSignals, SmsFacts, SmsKind } from "../shared/types.ts";
+import type { ContentPart } from "./caimex.ts";
+
 export const PROMPT_VERSION = "2026-12-04.2";
 
 // ---------------------------------------------------------------------------
@@ -37,7 +40,7 @@ Reply with ONLY a JSON object, no prose, with exactly these keys:
   "quality_issues": string[]   // e.g. ["glare", "blur", "cropped", "too dark"]; empty if none
 }`;
 
-export function idExtractUser(imageDataUrl) {
+export function idExtractUser(imageDataUrl: string): ContentPart[] {
   return [
     { type: "text", text: "Read this identity document photo and return the JSON object." },
     { type: "image_url", image_url: { url: imageDataUrl } },
@@ -71,16 +74,16 @@ Reply with ONLY a JSON object:
   "reviewer_summary": string   // <= 40 words, plain English, for the human reviewer
 }`;
 
-export function riskUser(signals) {
+export function riskUser(signals: RiskSignals): string {
   return `SIGNALS (JSON, computed by the system):\n${JSON.stringify(signals, null, 2)}`;
 }
 
 // ---------------------------------------------------------------------------
 // 3. Pensioner help assistant (text, multilingual)
 // ---------------------------------------------------------------------------
-const LANG_NAME = { en: "English", sn: "Shona (chiShona)", nd: "Ndebele (isiNdebele)" };
+const LANG_NAME: Record<Lang, string> = { en: "English", sn: "Shona (chiShona)", nd: "Ndebele (isiNdebele)" };
 
-export function assistSystem(lang, ctx) {
+export function assistSystem(lang: Lang, ctx: Record<string, string | undefined>): string {
   return `You are "LifeCheck Helper", a patient assistant for elderly pensioners in Zimbabwe who need to complete their yearly proof of life (life certificate) so their pension keeps being paid.
 
 Language: reply in ${LANG_NAME[lang] || "English"}. If the pensioner writes in another of English/Shona/Ndebele, reply in the language they used.
@@ -106,7 +109,7 @@ Safety rules (always follow):
 // ---------------------------------------------------------------------------
 // 4. SMS writer (text, multilingual) — output is validated for required facts
 // ---------------------------------------------------------------------------
-export function smsSystem(lang, kind = "confirmed") {
+export function smsSystem(lang: Lang, kind: SmsKind = "confirmed"): string {
   const content = kind === "pending"
     ? `Must include: greeting with first name; we RECEIVED the proof of life; a staff member will check it; the pension is NOT paused while we check; reference; helpline for questions.
 Do NOT say it is confirmed or approved. Do NOT mention any due date.
@@ -119,6 +122,6 @@ ${content}
 Reply with ONLY a JSON object: { "sms": string }`;
 }
 
-export function smsUser(facts) {
+export function smsUser(facts: Partial<SmsFacts>): string {
   return `FACTS:\n${JSON.stringify(facts, null, 2)}`;
 }
