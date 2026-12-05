@@ -838,11 +838,13 @@ function viewAgentLogin(): void {
   const aid = $<HTMLInputElement>("#aid");
   const apin = $<HTMLInputElement>("#apin");
   $all("[data-fill]", app).forEach((b) => b.addEventListener("click", () => { aid.value = b.dataset.fill ?? ""; apin.value = "1234"; }));
-  $("#login").addEventListener("submit", (e) => {
+  $("#login").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const id = aid.value.trim().toUpperCase();
-    const a = AGENTS.find((x) => x.id === id && x.pin === apin.value);
-    if (!a) { const el = $("#lerr"); el.textContent = "Wrong agent ID or PIN."; el.hidden = false; return; }
+    const err = $("#lerr");
+    let a: AgentSession | null = null;
+    try { a = await store.agentLogin(aid.value.trim().toUpperCase(), apin.value); }
+    catch (ex) { err.textContent = `Could not log in: ${ex instanceof Error ? ex.message : String(ex)}`; err.hidden = false; return; }
+    if (!a) { err.textContent = "Wrong agent ID or PIN."; err.hidden = false; return; }
     session.agent = { id: a.id, name: a.name, branch: a.branch, lat: a.lat, lng: a.lng };
     try { sessionStorage.setItem("lifecheck.agent", JSON.stringify(session.agent)); } catch { /* storage blocked */ }
     viewAgentHome();
@@ -1424,7 +1426,15 @@ function route(): void {
     if (id) { $<HTMLInputElement>("#pid").value = id; $<HTMLFormElement>("#idform").requestSubmit(); }
     return;
   }
-  if (h.startsWith("/agent")) return session.agent ? viewAgentHome() : viewAgentLogin();
+  if (h.startsWith("/agent")) {
+    if (!session.agent) return viewAgentLogin();
+    viewAgentHome();
+    // Pick up checks, reviews and USSD activity from other devices.
+    store.sync().then((changed) => {
+      if (changed && location.hash === `#${h}` && session.agent && $opt("#results")) viewAgentHome($opt<HTMLInputElement>("#q")?.value ?? "");
+    });
+    return;
+  }
   if (h.startsWith("/verify/")) return viewVerify(decodeURIComponent(h.slice(8)));
   if (h.startsWith("/ussd")) return viewUssd();
   if (h.startsWith("/places")) return viewPlaces(new URLSearchParams(h.split("?")[1] ?? "").get("town") ?? "");
@@ -1545,15 +1555,40 @@ langSel.addEventListener("change", () => {
 });
 applyStaticText();
 
-$("#reset").addEventListener("click", () => {
-  if (!confirm("Clear all demo verifications, enrolled faces, reviews and SMS?")) return;
-  store.resetDemo();
+$("#reset").addEventListener("click", async () => {
+  const shared = store.storeMode() === "supabase";
+  if (!confirm(shared
+    ? "Reset the shared Supabase demo data? This reloads the demo pensioners, history, reviews and SMS for everyone using this demo."
+    : "Clear all demo verifications, enrolled faces, reviews and SMS?")) return;
+  const btn = $<HTMLButtonElement>("#reset");
+  btn.disabled = true;
+  try { await store.resetDemo(); }
+  catch (e) { alert(`Reset failed: ${e instanceof Error ? e.message : String(e)}`); }
+  finally { btn.disabled = false; }
   $("#sms").hidden = true;
   help.msgs = [];
+  refreshDbStatus();
   route();
 });
+
+function refreshDbStatus(): void {
+  const el = $("#db-status");
+  const err = store.storeError();
+  if (store.storeMode() === "supabase") {
+    el.textContent = err ? "Data: Supabase (last save failed)" : "Data: Supabase";
+    el.dataset.state = err ? "fallback" : "on";
+    el.title = err || "Shared demo data stored in Supabase";
+  } else {
+    el.textContent = "Data: this browser";
+    el.dataset.state = err ? "fallback" : "local";
+    el.title = err ? `Supabase unavailable: ${err}` : "Supabase not configured: demo data is kept in this browser";
+  }
+}
+store.onStoreStatus(refreshDbStatus);
 
 window.addEventListener("load", () => loadModels()); // warm up face models
 hydrateIcons();
 refreshHealth();
+await store.initStore();
+refreshDbStatus();
 route();

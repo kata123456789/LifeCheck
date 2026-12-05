@@ -15,10 +15,12 @@ import * as caimex from "./server/caimex.ts";
 import * as P from "./server/prompts.ts";
 import * as L from "./server/logic.ts";
 import * as U from "./server/ussd.ts";
+import * as DB from "./server/db.ts";
+import { validateDbOp } from "./server/dbops.ts";
 import { toJavaScript } from "./server/transpile.ts";
 import type {
-  AiLogResponse, AiMeta, AiRisk, AssistRequest, AssistResponse, HealthResponse, IdCheckRequest, IdCheckResponse,
-  IdExtract, Lang, Loose, RiskContext, RiskResponse, SmsFacts, SmsRequest, SmsResponse, UssdRequest, UssdResponse,
+  AgentLoginResponse, AiLogResponse, AiMeta, AiRisk, AssistRequest, AssistResponse, HealthResponse, IdCheckRequest, IdCheckResponse,
+  IdExtract, Lang, Loose, RiskContext, RiskResponse, SmsFacts, SmsRequest, SmsResponse, StateResponse, UssdRequest, UssdResponse,
 } from "./shared/types.ts";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -62,8 +64,10 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   return body as Record<string, unknown>;
 }
 
-// Simple per-IP rate limit for AI endpoints (protects the CAIMEx budget).
+// Simple per-IP rate limit: 30/min for AI endpoints (protects the CAIMEx
+// budget), a looser one for storage writes.
 const buckets = new Map<string, { n: number; reset: number }>();
+const STORAGE_PATHS = new Set(["/api/db", "/api/agent-login"]);
 function rateLimit(ip: string, limit = 30, windowMs = 60000): void {
   const now = Date.now();
   const b = buckets.get(ip) || { n: 0, reset: now + windowMs };
@@ -208,6 +212,30 @@ const api: Record<string, Handler> = {
     }
   },
 
+  // Storage. With Supabase configured the browser loads everything from here and
+  // sends each write to /api/db; otherwise it keeps data in localStorage.
+  async "GET /api/state"(): Promise<StateResponse> {
+    if (!DB.dbEnabled()) return { db: "off" };
+    try { return await DB.getState(); }
+    catch (e) { throw new HttpError(502, caimex.errorMessage(e)); }
+  },
+
+  async "POST /api/db"(raw): Promise<{ ok: true }> {
+    if (!DB.dbEnabled()) throw new HttpError(503, "Supabase is not configured");
+    let op;
+    try { op = validateDbOp(raw); } catch (e) { throw new HttpError(400, caimex.errorMessage(e)); }
+    try { await DB.applyOp(op); } catch (e) { throw new HttpError(502, caimex.errorMessage(e)); }
+    return { ok: true };
+  },
+
+  // Checked on the server so agent PINs never reach the browser from the database.
+  async "POST /api/agent-login"(raw): Promise<AgentLoginResponse> {
+    const id = typeof raw.id === "string" ? raw.id.slice(0, 20) : "";
+    const pin = typeof raw.pin === "string" ? raw.pin.slice(0, 12) : "";
+    try { return { agent: await DB.agentLogin(id, pin) }; }
+    catch (e) { throw new HttpError(502, caimex.errorMessage(e)); }
+  },
+
   // 5. USSD channel for basic phones. Same input as a USSD gateway callback
   //    (all keys so far in `text`); the menu is deterministic (server/ussd.ts).
   //    Follow-up SMS work is awaited, never left running in the background
@@ -216,10 +244,16 @@ const api: Record<string, Handler> = {
   //    (same refs: they come from the session and keys) to get the SMS.
   async "POST /api/ussd"(raw): Promise<UssdResponse> {
     const body = raw as Loose<UssdRequest>;
+    await DB.loadRegistry().catch((e) => console.error("Supabase registry:", caimex.errorMessage(e)));
     const phone = String(body.phoneNumber ?? "").replace(/[^\d+ ]/g, "").slice(0, 20);
     const known: Record<string, string> = {};
     if (body.known && typeof body.known === "object") {
       for (const [id, d] of Object.entries(body.known).slice(0, 50)) if (typeof d === "string") known[id.slice(0, 20)] = d.slice(0, 30);
+    }
+    // With Supabase, the database is the source of truth (a real gateway sends no `known`).
+    if (DB.dbEnabled()) {
+      try { Object.assign(known, await DB.lastVerifiedMap()); }
+      catch (e) { console.error("Supabase verifications:", caimex.errorMessage(e)); }
     }
     const r = U.handleUssd({
       sessionId: String(body.sessionId ?? "").slice(0, 64),
@@ -277,7 +311,10 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     if (url.pathname.startsWith("/api/")) {
       const handler = api[`${req.method} ${url.pathname}`];
       if (!handler) throw new HttpError(404, "Unknown endpoint");
-      if (req.method === "POST") rateLimit(clientIp(req));
+      if (req.method === "POST") {
+        const storage = STORAGE_PATHS.has(url.pathname);
+        rateLimit(`${storage ? "db" : "ai"}:${clientIp(req)}`, storage ? 120 : 30);
+      }
       const body = req.method === "POST" ? await readJson(req) : {};
       return send(res, 200, await handler(body));
     }
@@ -295,4 +332,7 @@ if (!process.env.VERCEL) createServer(handle).listen(PORT, () => {
   console.log(caimex.enabled()
     ? `CAIMEx: ${caimex.config.baseUrl} · text=${caimex.config.textModels.join(">")} · vision=${caimex.config.visionModels.join(">")}`
     : "CAIMEx: no CAIMEX_API_KEY set — AI features use rules-based fallbacks. Copy .env.example to .env to enable.");
+  console.log(DB.dbEnabled()
+    ? `Storage: Supabase at ${DB.dbConfig.url}`
+    : "Storage: browser localStorage (set SUPABASE_URL and SUPABASE_SECRET_KEY to use Supabase).");
 });

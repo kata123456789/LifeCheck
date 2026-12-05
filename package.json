@@ -11,7 +11,8 @@
     "start": "node server.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "db:seed": "node scripts/db-seed.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

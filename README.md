@@ -13,6 +13,19 @@ npm install && npm run typecheck   # optional: strict TypeScript check (dev-only
 
 You need Node 22.18 or later. The whole project is TypeScript, and there are no runtime npm dependencies and no build step: Node runs the server's `.ts` files directly, and the server strips types from the browser's `.ts` modules as it serves them. `typescript` and `@types/node` are dev-only, for `npm run typecheck`. Without an API key, every AI feature falls back to clearly labelled rules, so the demo still works.
 
+### Shared storage with Supabase (optional)
+
+Without Supabase, demo data lives in the browser's `localStorage`. With it, every device (a pensioner's phone, an agent's laptop, the USSD simulator) shares one database, so a check done on one device shows up in the agent review queue on another.
+
+1. Create a free project at [supabase.com](https://supabase.com).
+2. In **SQL Editor**, paste and run [`supabase/schema.sql`](supabase/schema.sql) (8 tables, row-level security on).
+3. In **Project Settings → API Keys**, copy the project URL and a **secret** key into `.env` as `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (and into Vercel's environment variables when deploying).
+4. Run `npm run db:seed` to load the demo data, then `npm start`. The footer shows **Data: Supabase**.
+
+Only the server talks to Supabase, through its REST API with plain `fetch` (still no runtime dependencies). The browser loads data from `GET /api/state` and sends each change to `POST /api/db`, which validates it first (`server/dbops.ts`). The key never reaches the browser, and agent PINs are checked on the server (`POST /api/agent-login`). **Reset demo** reloads the seed for everyone.
+
+The demo seed (`server/seed.ts`, dates relative to the day you seed) adds 7 pensioners and 2 agents to the 5 core pensioners, plus a history: auto-approved, agent-approved and rejected checks, two cases waiting in the review queue (one medium risk with earlier face mismatches, one high risk captured 42 km from the branch by an agent doing 14 checks an hour), and USSD bookings, scam reports and SMS. The core 5 pensioners get no seeded checks, so the demo script below works the same.
+
 Camera access needs `localhost` or HTTPS. To test on a phone, use a tunnel such as `ngrok http 3000`.
 
 ## Deploy to Vercel
@@ -20,7 +33,7 @@ Camera access needs `localhost` or HTTPS. To test on a phone, use a tunnel such 
 `vercel.json` runs `scripts/vercel-build.ts`, which packages the app as a single Node 24 serverless function. It uses the same `handle` function as `npm start`, and nothing is compiled.
 
 1. On vercel.com, choose **Add New → Project**, import this GitHub repo and keep the defaults.
-2. Under **Environment Variables**, add `CAIMEX_API_KEY`. The other variables from `.env.example` are optional.
+2. Under **Environment Variables**, add `CAIMEX_API_KEY`, and `SUPABASE_URL` + `SUPABASE_SECRET_KEY` for shared storage. The other variables from `.env.example` are optional.
 3. Deploy. Every push to `main` then redeploys automatically.
 
 Without a key the deployed app still works, using its rules-based fallbacks.
@@ -127,6 +140,7 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
 - **Accessibility.** Prompts are spoken aloud. Text is large and high contrast. The whole pensioner flow (screens, prompts, help and SMS) switches between English, Shona and Ndebele. Agent mode exists for pensioners without a smartphone.
 - **Anti-spoofing.** Liveness uses random challenges. The face must stay the same from start to end of the check. The ID check flags cards that look like a screen or photocopy.
 - **Abuse limits.** API calls are rate limited per IP, and request bodies have a size limit.
+- **Database access.** Only the server holds the Supabase secret key. Every table has row-level security on with no public policies, so the public key can read nothing. Writes from the browser are validated (shape, size, reference format) before they are stored. Face matching stores descriptors (numbers), not face images; the capture photo is kept with the verification record only so a reviewer can see it.
 
 ## Demo script (about 3 minutes)
 
@@ -147,6 +161,7 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
   - the task time limit
   - that no payloads are logged
 - **USSD tests** (`test/ussd.test.ts`) walk every menu path in all 3 languages and check that every screen starts with `CON`/`END`, fits in 160 characters, and has no unfilled placeholders. They also cover invalid input, unregistered phone numbers, agent checks and the triage rules. `test/ussd-ai.test.ts` uses a mock gateway to check that an answer asking for a PIN is rejected and the fallback is sent, and that triage falls back to rules when the gateway is down.
+- **Storage tests** (`test/db.test.ts`) check the demo seed (statuses, review queue risk levels, every row passes write validation), that bad writes are rejected, and the Supabase REST client's headers and its "run schema.sql" hint, against a mocked `fetch`.
 - **Live tests:** we ran all four tasks against the real gateway, including a prompt-injection attempt on the help assistant, which it refused.
 
 ## Credits (what we built vs. what we used)
@@ -156,6 +171,7 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
   - the TypeScript server, the shared API types, the CAIMEx client (retry, fallback, repair, time limit), all prompts, validators, risk rules and guardrails
   - the tests
 - **CAIMEx (Econet)** provides the AI models listed above.
+- **[Supabase](https://supabase.com)** (hosted Postgres) stores the shared demo data when configured, through its REST API.
 - **[MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker)** (Google, Apache-2.0) supplies the on-device 478-point face mesh and blendshapes (eye blink, smile) that drive the liveness challenges.
 - **[@vladmandic/face-api](https://github.com/vladmandic/face-api)** (MIT) supplies the 128-d face descriptors for face matching (and runs the challenges if MediaPipe can't load), together with its pretrained models.
 - **[qrcodejs](https://github.com/davidshimjs/qrcodejs)** (MIT) draws the QR code on the badge.
@@ -169,7 +185,7 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
 ## Known limitations
 
 - **Office list.** NSSA's website blocks automated fetches, so the office list was assembled from search results quoting it and may be incomplete. Coordinates are town centres, good enough for sorting by distance, not for navigation (the Directions button searches the address instead).
-- **Mock data.** Records are kept in the browser (`localStorage`). In production they would come from NSSA's records through an API, and the reference face would come from the national ID photo.
-- **USSD is simulated.** The menu runs behind `POST /api/ussd` in the standard gateway format, but no real short code is registered, and SMS messages appear in the simulator's inbox instead of being sent. Going live needs a gateway account, a short code from the network operator and an SMS sender. Bookings and reports are stored in the browser, like the rest of the demo data.
+- **Mock data.** Records are kept in Supabase when configured, otherwise in the browser (`localStorage`). Agent login is a demo PIN check, not real authentication. In production they would come from NSSA's records through an API, and the reference face would come from the national ID photo.
+- **USSD is simulated.** The menu runs behind `POST /api/ussd` in the standard gateway format, but no real short code is registered, and SMS messages appear in the simulator's inbox instead of being sent. Going live needs a gateway account, a short code from the network operator and an SMS sender. Bookings and reports are stored with the rest of the demo data.
 - **Translations.** The Shona and Ndebele screen text (`public/ts/i18n.ts`), the USSD menus (`server/ussd.ts`) and liveness prompts were written by the team and need checking by a native speaker.
 - **Spoofing.** On-device liveness is a challenge-response check, not certified presentation-attack detection. A production system would add a certified PAD SDK.

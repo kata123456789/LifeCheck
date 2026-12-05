@@ -347,3 +347,50 @@ export interface UssdResponse {
   /** True when wait=false skipped an SMS answer or report triage that is still to come. */
   pending?: boolean;
 }
+
+// ---------------------------------------------------------------------------
+// Storage (Supabase through the server; see server/db.ts)
+// ---------------------------------------------------------------------------
+/** A verification record as stored. Its full shape is VerificationRecord in public/ts/types.ts. */
+export type StoredVerification = Record<string, unknown>;
+
+export interface StoredSms {
+  to: string;
+  text: string;
+  at: string;
+}
+
+/** GET /api/state. `db: "off"` means Supabase is not configured: the browser keeps data in localStorage. */
+export type StateResponse =
+  | { db: "off" }
+  | {
+      db: "supabase";
+      pensioners: Pensioner[];
+      /** Agents without their PINs (login is checked by POST /api/agent-login). */
+      agents: Omit<Agent, "pin">[];
+      verifications: StoredVerification[];
+      faces: Record<string, number[]>;
+      faceFailures: Record<string, number>;
+      sms: StoredSms[];
+      ussd: { bookings: UssdBooking[]; reports: UssdReport[]; sms: (UssdSms & { at: string })[] };
+    };
+
+/** POST /api/db: one write from the browser. */
+export type DbOp =
+  | { op: "addVerification"; record: StoredVerification }
+  | { op: "updateVerification"; ref: string; review: { status: "approved" | "rejected"; by: string; at: string } }
+  | { op: "enrollFace"; pensionerId: string; descriptor: number[] }
+  | { op: "faceFailure"; pensionerId: string }
+  | { op: "addSms"; channel: "web" | "ussd"; to: string; text: string; at: string; ai?: AiMeta }
+  | { op: "ussdBooking"; booking: UssdBooking }
+  | { op: "ussdReport"; report: UssdReport }
+  | { op: "reset" };
+
+export interface AgentLoginRequest {
+  id: string;
+  pin: string;
+}
+
+export interface AgentLoginResponse {
+  agent: Omit<Agent, "pin"> | null;
+}

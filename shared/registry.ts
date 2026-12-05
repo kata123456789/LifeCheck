@@ -4,7 +4,8 @@
 // to the browser as /shared/registry.ts (types stripped).
 import type { Agent, Pensioner, StatusCode } from "./types.ts";
 
-export const PENSIONERS: Pensioner[] = [
+/** The built-in demo registry. Never changed at run time (seeding and fallbacks use it). */
+export const DEMO_PENSIONERS: readonly Pensioner[] = [
   {
     id: "63-123456-A-42",
     pensionNo: "NP-100234",
@@ -57,11 +58,15 @@ export const PENSIONERS: Pensioner[] = [
   },
 ];
 
-export const AGENTS: Agent[] = [
+export const DEMO_AGENTS: readonly Agent[] = [
   { id: "AG-1021", pin: "1234", name: "Rudo Makoni", branch: "Harare First St Branch", lat: -17.8292, lng: 31.0522 },
   { id: "AG-2044", pin: "1234", name: "Themba Sibanda", branch: "Bulawayo Main St Branch", lat: -20.1539, lng: 28.5868 },
   { id: "FA-3007", pin: "1234", name: "Nyasha Gumbo", branch: "Field Agent – Mutare Rural", lat: -18.9707, lng: 32.6709 },
 ];
+
+/** The live registry: starts as the demo data; refreshed in place from Supabase when it is configured. */
+export const PENSIONERS: Pensioner[] = DEMO_PENSIONERS.map((p) => ({ ...p }));
+export const AGENTS: Agent[] = DEMO_AGENTS.map((a) => ({ ...a }));
 
 // Proof of life is valid for 12 months; a 60-day grace period follows before
 // payments are suspended.
