@@ -5,12 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>LifeCheck</title>
   <meta name="description" content="Pensioner proof-of-life with selfie liveness — self-service and agent-assisted." />
-  <meta name="theme-color" content="#3a47d5" />
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='28' fill='%233a47d5'/><path d='M30 52l13 13 27-29' fill='none' stroke='white' stroke-width='11' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+  <meta name="theme-color" content="#2b555b" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='28' fill='%232b555b'/><path d='M30 52l13 13 27-29' fill='none' stroke='white' stroke-width='11' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" />
   <link rel="stylesheet" href="css/styles.css" />
+  <!-- Apply saved text size / contrast before first paint (app.ts owns the controls) -->
+  <script>
+    try {
+      var r = document.documentElement, s = localStorage.getItem("lifecheck.textSize");
+      if (s === "1" || s === "2") r.dataset.textSize = s;
+      if (localStorage.getItem("lifecheck.contrast") === "high") r.dataset.contrast = "high";
+    } catch (e) { /* storage blocked */ }
+  </script>
   <!-- face-api.js (TF.js) for on-device face detection, landmarks & descriptors -->
   <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/dist/face-api.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
@@ -19,24 +27,84 @@
   <script type="module" src="ts/app.ts"></script>
 </head>
 <body>
+  <a class="skip" href="#app">Skip to content</a>
+  <div class="shell">
   <header class="topbar">
     <a href="#/" class="brand" aria-label="LifeCheck home">
       <span class="brand-mark" aria-hidden="true"><i data-icon="shield-check" data-size="18"></i></span>
-      <span>LifeCheck</span>
+      <span class="brand-word">Life<span>Check</span></span>
     </a>
-    <nav class="modes" aria-label="Mode">
+    <nav class="modes" aria-label="Main">
+      <a href="#/" data-mode="home">Home</a>
       <a href="#/self" data-mode="self">Pensioner</a>
       <a href="#/agent" data-mode="agent">Agent</a>
+      <a href="#/places" data-mode="places">Offices</a>
+      <a href="#/ussd" data-mode="ussd">Basic phone</a>
     </nav>
-    <label class="lang">
-      <span class="sr-only" id="lang-label">Language</span>
-      <select id="lang">
-        <option value="en">English</option>
-        <option value="sn">Shona</option>
-        <option value="nd">Ndebele</option>
-      </select>
-    </label>
+    <div class="top-tools">
+      <label class="lang tool-select" title="Language">
+        <i data-icon="languages" data-size="20"></i>
+        <span class="sr-only" id="lang-label">Language</span>
+        <select id="lang">
+          <option value="en">English</option>
+          <option value="sn">Shona</option>
+          <option value="nd">Ndebele</option>
+        </select>
+      </label>
+      <div class="a11y">
+        <button type="button" class="tool" id="a11y-btn" aria-expanded="false" aria-controls="a11y-pop" title="Text size and contrast">
+          <i data-icon="accessibility" data-size="22"></i><span class="sr-only">Text size and contrast</span>
+        </button>
+        <div class="a11y-pop" id="a11y-pop" hidden>
+          <div class="display-ctrls" role="group" aria-label="Text size and contrast">
+            <button type="button" id="text-smaller" class="util-btn" aria-label="Smaller text">A−</button>
+            <button type="button" id="text-larger" class="util-btn util-btn-lg" aria-label="Larger text">A+</button>
+            <button type="button" id="contrast" class="util-btn" aria-pressed="false">
+              <i data-icon="contrast" data-size="16"></i><span class="contrast-label">Contrast</span>
+            </button>
+          </div>
+          <a class="helpline" href="tel:0800000000">
+            <i data-icon="phone" data-size="16"></i>
+            <span class="helpline-label">Free helpline</span>
+            <strong>0800 000 000</strong>
+          </a>
+        </div>
+      </div>
+      <a href="#/self" class="btn btn-primary btn-pill get-started"><span class="get-started-label">Get started</span> <i data-icon="arrow-right" data-size="20"></i></a>
+      <button type="button" class="menu-btn" id="menu-btn" aria-expanded="false" aria-controls="menu">
+        <span class="sr-only">Menu</span><span class="bars" aria-hidden="true"><span></span><span></span><span></span></span>
+      </button>
+    </div>
   </header>
+
+  <!-- Mobile menu sheet -->
+  <div class="menu" id="menu" aria-label="Menu" role="dialog" aria-modal="true" hidden>
+    <div class="menu-top">
+      <div class="menu-head">
+        <span class="brand-word light">Life<span>Check</span></span>
+        <button type="button" class="menu-close" id="menu-close" aria-label="Close menu"><i data-icon="x" data-size="28"></i></button>
+      </div>
+      <form class="menu-search" id="menu-search" autocomplete="off">
+        <label class="sr-only" for="menu-q">National ID or pension number</label>
+        <input id="menu-q" placeholder="Your ID or pension number…" />
+        <button type="submit" aria-label="Find my record"><i data-icon="search" data-size="22"></i></button>
+      </form>
+      <a class="menu-row" href="tel:0800000000"><i data-icon="phone" data-size="20"></i><span>Free helpline 0800 000 000</span><i data-icon="arrow-right" data-size="20"></i></a>
+      <div class="menu-row menu-langs" role="group" aria-label="Language"><i data-icon="languages" data-size="20"></i>
+        <button type="button" data-lang="en">English</button><button type="button" data-lang="sn">Shona</button><button type="button" data-lang="nd">Ndebele</button>
+      </div>
+    </div>
+    <div class="menu-bottom">
+      <nav class="menu-links" aria-label="Main">
+        <a href="#/" data-mode="home">Home <i data-icon="arrow-right" data-size="20"></i></a>
+        <a href="#/self" data-mode="self">Pensioner self-service <i data-icon="arrow-right" data-size="20"></i></a>
+        <a href="#/agent" data-mode="agent">Agent <i data-icon="arrow-right" data-size="20"></i></a>
+        <a href="#/places" data-mode="places">Offices <i data-icon="arrow-right" data-size="20"></i></a>
+        <a href="#/ussd" data-mode="ussd">Basic phone (USSD) <i data-icon="arrow-right" data-size="20"></i></a>
+      </nav>
+      <a href="#/self" class="btn btn-primary btn-pill btn-block"><span class="get-started-label">Get started</span> <i data-icon="arrow-right" data-size="20"></i></a>
+    </div>
+  </div>
 
   <main id="app" tabindex="-1"></main>
 
@@ -44,7 +112,9 @@
     <span id="ai-status" class="ai-status" data-state="checking">AI: checking…</span> ·
     Hackathon prototype · mock data · face analysis runs on this device ·
     <button type="button" id="reset" class="linklike">Reset demo</button>
+    <span class="photo-credit">Photos: Unsplash</span>
   </footer>
+  </div>
 
   <!-- Simulated SMS handset -->
   <aside id="sms" class="sms" aria-live="polite" hidden>

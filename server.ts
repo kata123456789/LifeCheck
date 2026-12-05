@@ -14,14 +14,18 @@ import { fileURLToPath } from "node:url";
 import * as caimex from "./server/caimex.ts";
 import * as P from "./server/prompts.ts";
 import * as L from "./server/logic.ts";
+import * as U from "./server/ussd.ts";
 import { toJavaScript } from "./server/transpile.ts";
 import type {
   AiLogResponse, AiMeta, AiRisk, AssistRequest, AssistResponse, HealthResponse, IdCheckRequest, IdCheckResponse,
-  IdExtract, Lang, Loose, RiskContext, RiskResponse, SmsFacts, SmsRequest, SmsResponse,
+  IdExtract, Lang, Loose, RiskContext, RiskResponse, SmsFacts, SmsRequest, SmsResponse, UssdRequest, UssdResponse,
 } from "./shared/types.ts";
 
 const PORT = Number(process.env.PORT || 3000);
-const PUBLIC = join(dirname(fileURLToPath(import.meta.url)), "public");
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const PUBLIC = join(ROOT, "public");
+// Browser-safe shared modules (no Node APIs, no secrets) served beside public/.
+const SHARED_FOR_BROWSER = new Set(["/shared/places.ts", "/shared/registry.ts"]);
 const MAX_BODY = 3 * 1024 * 1024; // ID photo as data URL
 
 const MIME: Record<string, string> = {
@@ -156,7 +160,8 @@ const api: Record<string, Handler> = {
       first_name: String(body.context?.firstName || "").slice(0, 40) || undefined,
       proof_of_life_status: String(body.context?.status || "unknown").slice(0, 30),
       due_date: body.context?.due ? String(body.context.due) : undefined,
-      payments_pause_on: body.context?.suspendOn ? String(body.context.suspendOn) : undefined,
+      payments_pause_on: body.context?.suspendOn ? String(body.context.suspendOn).slice(0, 30) : undefined,
+      home_district: body.context?.district ? String(body.context.district).slice(0, 40) : undefined,
     };
     try {
       const r = await caimex.chatText({
@@ -202,6 +207,38 @@ const api: Record<string, Handler> = {
       return { sms: fallback, ai: aiMeta("fallback", { error: caimex.errorMessage(e) }) };
     }
   },
+
+  // 5. USSD channel for basic phones. Same input as a USSD gateway callback
+  //    (all keys so far in `text`); the menu is deterministic (server/ussd.ts).
+  //    Follow-up SMS work is awaited, never left running in the background
+  //    (a serverless function could cut it off). The simulator first asks with
+  //    wait=false to show the END screen at once, then repeats the request
+  //    (same refs: they come from the session and keys) to get the SMS.
+  async "POST /api/ussd"(raw): Promise<UssdResponse> {
+    const body = raw as Loose<UssdRequest>;
+    const phone = String(body.phoneNumber ?? "").replace(/[^\d+ ]/g, "").slice(0, 20);
+    const known: Record<string, string> = {};
+    if (body.known && typeof body.known === "object") {
+      for (const [id, d] of Object.entries(body.known).slice(0, 50)) if (typeof d === "string") known[id.slice(0, 20)] = d.slice(0, 30);
+    }
+    const r = U.handleUssd({
+      sessionId: String(body.sessionId ?? "").slice(0, 64),
+      phoneNumber: phone,
+      text: String(body.text ?? "").slice(0, 500),
+      known,
+    });
+    const out: UssdResponse = { reply: r.reply, sms: [] };
+    if (r.sms) out.sms.push({ to: phone, text: r.sms, ai: aiMeta("template") });
+    if (r.booking) out.booking = r.booking;
+    if ((r.ask || r.report) && body.wait === false) return { ...out, pending: true };
+    if (r.ask && r.pensioner) out.sms.push(await U.answerByUssd(r.ask.question, r.lang, r.pensioner, phone, known));
+    if (r.report && r.pensioner) {
+      const t = await U.triageUssdReport(r.report, r.lang, r.pensioner, phone);
+      out.report = t.report;
+      out.sms.push(t.sms);
+    }
+    return out;
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -210,8 +247,9 @@ const api: Record<string, Handler> = {
 async function serveStatic(req: IncomingMessage, res: ServerResponse): Promise<void> {
   let path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
   if (path.endsWith("/")) path += "index.html";
-  const file = normalize(join(PUBLIC, path));
-  if (!file.startsWith(PUBLIC)) throw new HttpError(403, "Forbidden");
+  const shared = SHARED_FOR_BROWSER.has(path);
+  const file = shared ? join(ROOT, path) : normalize(join(PUBLIC, path));
+  if (!shared && !file.startsWith(PUBLIC)) throw new HttpError(403, "Forbidden");
   if (file.endsWith(".d.ts")) throw new HttpError(404, "Not found");
   let mtimeMs: number;
   try {

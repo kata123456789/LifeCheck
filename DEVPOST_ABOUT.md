@@ -19,29 +19,31 @@ Econet's **CAIMEx** gateway does four jobs: reading ID cards, reviewing fraud ri
 
 LifeCheck is written in **TypeScript** end to end: a Node server with **no runtime npm dependencies** and a web frontend with no build step. Node runs the server's TypeScript directly, the server strips types from the browser modules as it serves them, and one shared file defines every API request and response, so the browser and server can't drift apart. Everything passes a `strict` type check.
 
-**Face checks run on the device.** We used `face-api.js` for face detection, landmarks and 128-dimension face descriptors, and wrote our own liveness challenge engine on top of it. No face image is ever sent to the AI.
+**Face checks run on the device.** We use **MediaPipe Face Landmarker** (a 478-point face mesh plus expression blendshapes, at video frame rate) for the liveness challenges and `face-api.js` for 128-dimension face descriptors, and wrote our own liveness challenge engine on top of them. No face image is ever sent to the AI.
 
-A **blink** is detected using the eye aspect ratio from the six eye landmarks:
+A **blink** is detected from two independent signals: MediaPipe's `eyeBlink` blendshape, and the eye aspect ratio from six eye points of the mesh:
 
 $$
 \text{EAR} = \frac{\lVert p_2 - p_6 \rVert + \lVert p_3 - p_5 \rVert}{2\,\lVert p_1 - p_4 \rVert}
 $$
 
-Older faces and glasses vary a lot, so we don't use a fixed threshold. We keep a running open-eye baseline while the person faces the camera, and a blink counts when the ratio drops and then recovers:
+Older faces, hooded eyelids and glasses vary a lot, so we don't use a fixed threshold. We learn each person's open-eye level as the 75th percentile of recent frames taken while they face the camera (so the closure itself can't drag it down). A blink counts when either signal drops well below that level and then recovers, with a short minimum closure to ignore one-frame glitches:
 
 $$
-\text{EAR}_{\text{open}} \leftarrow 0.9\,\text{EAR}_{\text{open}} + 0.1\,\text{EAR},
+\text{closed} \iff s < 0.6\,s_{\text{open}},
 \qquad
-\text{blink} \iff \text{EAR} < \min\!\left(0.2,\; 0.72\,\text{EAR}_{\text{open}}\right)
+\text{reopened} \iff s > 0.8\,s_{\text{open}}
 $$
 
-A **head turn** uses where the nose sits between the edges of the jaw:
+When the eyes are closed, the app says "Now open your eyes" aloud, because the person can't see the screen.
+
+A **head turn** uses where the nose sits between the edges of the face:
 
 $$
-\text{yaw} = \frac{x_{\text{nose}} - x_{\text{jaw,left}}}{x_{\text{jaw,right}} - x_{\text{jaw,left}}}
+\text{yaw} = \frac{x_{\text{nose}} - x_{\text{face,left}}}{x_{\text{face,right}} - x_{\text{face,left}}}
 $$
 
-Looking straight ahead gives about 0.5. A turn has to pass 0.68 or 0.32 and be held briefly.
+Looking straight ahead gives about 0.5. A turn has to pass 0.66 or 0.34 and be held briefly.
 
 To stop someone swapping faces halfway through, the descriptor at the start must be close to the one at the end, and the final face must match the enrolled reference:
 
@@ -109,5 +111,5 @@ Every CAIMEx call is logged with task, model, latency and outcome, but no payloa
 
 - Connect to NSSA's real records, and use the national ID photo as the face reference.
 - Add a certified presentation-attack detection (PAD) SDK on top of our challenge-response liveness.
-- Add a USSD flow to start a check or find the nearest agent, since pensioners have asked NSSA for one.
+- Put the USSD menu (now running in our simulator) on a real short code through a USSD gateway, with real SMS delivery.
 - Have native speakers review the Shona and Ndebele, and test the flow with pensioners and tellers.

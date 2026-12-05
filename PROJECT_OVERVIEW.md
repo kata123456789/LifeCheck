@@ -10,11 +10,12 @@
 
 ## 1. What it is, in one paragraph
 
-LifeCheck is a digital **proof-of-life** service for pensioners in Zimbabwe. A pensioner can prove they are alive with a live selfie that takes about a minute on their own phone. Pensioners without a smartphone can get the same check from an agent at a partner bank branch or a field agent. The service replaces the yearly trip to stand in a queue for a paper life certificate. Econet's **CAIMEx** AI gateway handles four tasks:
+LifeCheck is a digital **proof-of-life** service for pensioners in Zimbabwe. A pensioner can prove they are alive with a live selfie that takes about a minute on their own phone. Pensioners without a smartphone can get the same check from an agent at a partner bank branch or a field agent. On any basic phone, they can dial a USSD code (`*384*55#`) to check their status, book an agent visit, check that an agent is real, ask a question or report a problem. The service replaces the yearly trip to stand in a queue for a paper life certificate. Econet's **CAIMEx** AI gateway handles five tasks:
 - reading ID cards
 - reviewing fraud risk
-- answering pensioners' questions in English, Shona and Ndebele
+- answering pensioners' questions in English, Shona and Ndebele, in the app and by SMS for USSD users
 - writing SMS confirmations
+- sorting problem reports from USSD users
 
 Face checks run entirely on the device. Deterministic code and human reviewers make every decision. The AI never approves anyone and never stops a payment.
 
@@ -63,7 +64,7 @@ The main constraints it identified were **NSSA buy-in** and **low smartphone use
 | User | Their situation | What LifeCheck gives them |
 |---|---|---|
 | **Pensioners with a smartphone** | Must travel and queue once a year, or lose their pension | A self-service check from home in about a minute, a verification badge with QR code, and an SMS in their language |
-| **Pensioners without a smartphone, or who struggle with technology** | Low smartphone use among the elderly is a known constraint **[Research]** | Agent mode: a teller at any partner branch, or a field agent in rural areas, does the check with them |
+| **Pensioners without a smartphone, or who struggle with technology** | Low smartphone use among the elderly is a known constraint **[Research]** | Agent mode: a teller at any partner branch, or a field agent in rural areas, does the check with them. USSD `*384*55#` on any phone: status, home-visit booking, agent check, questions and reports |
 | **Pensioners abroad** | Currently download, certify and email a form **[Research]** | The same self-service flow from anywhere with a camera and internet *(our extension of the design, not yet tested with this group)* |
 | **Bank tellers and field agents** | Need a quick check that is hard to fake and leaves a record | A guided flow: AI reads the ID, the system checks it against the record, captures the face, attaches GPS and a timestamp automatically, and shows an AI risk review |
 | **Pension fund reviewers (e.g. NSSA)** | Must stop ghost beneficiaries without cutting off real pensioners | A **human review queue** for anything that isn't low risk, cited reasons for each risk score, and an audit log of every AI call |
@@ -86,7 +87,7 @@ The main constraints it identified were **NSSA buy-in** and **low smartphone use
 4. **Do the live selfie** (`public/ts/liveness.ts`):
    - The app picks **two random challenges** from blink, turn left, turn right and smile, then asks the pensioner to look straight at the camera.
    - Prompts are shown and **spoken aloud** in English, Shona or Ndebele.
-   - A **blink** is detected from the eye aspect ratio falling below a running baseline. **Head turns** are detected from the nose position between the edges of the face. A **smile** is detected from the face-api "happy" expression score (above 0.75), which must be held briefly.
+   - The challenges run on **MediaPipe Face Landmarker** (478-point face mesh + blendshapes). A **blink** is detected from two signals, the `eyeBlink` blendshape and the eye aspect ratio from the mesh, each compared with the person's own open-eye level and required to drop and then recover (`public/ts/facesignals.ts`, unit-tested). **Head turns** are detected from the nose position between the edges of the face. A **smile** is detected from the `mouthSmile` blendshape, held briefly. If MediaPipe can't load, face-api.js 68-point landmarks run the same logic.
    - **The face must stay the same.** The face descriptor at the start is compared with the one at the end. If they are too far apart (Euclidean distance above 0.6), the check fails with "A different face appeared during the check."
    - **Face match:** the final face is compared with the pensioner's enrolled reference face, using a match threshold of 0.5 (`MATCH_THRESHOLD`). On the first digital check the face is enrolled as the reference.
 5. **Get a verification badge** with a reference number and a **QR code** (drawn with qrcodejs).
@@ -103,7 +104,21 @@ The main constraints it identified were **NSSA buy-in** and **low smartphone use
 6. **AI risk review.** `POST /api/risk` (see §5.2).
 7. **Submit.** Low-risk checks are recorded and the SMS is sent. Medium- and high-risk checks go to the **human review queue** (`store.ts` → `pendingReviews`). The pensioner's SMS then says the proof was *received and is being checked*, and that **their pension is not paused** while it is checked.
 
-### 4.3 Transparency features **[Code]** `server.ts`
+### 4.3 Find an office **[Code]** `shared/places.ts`, `public/ts/app.ts` → `viewPlaces`
+
+- Lists 17 NSSA offices and the demo partner bank branches, with filters and town or province search. Offices without a confirmed street address say "Call before you go" instead of guessing. **[Research]**: NSSA contacts page and a 2019 business directory
+- "Show the nearest to me" sorts by distance on the device. The location is never sent to the server. **[Design choice]**: privacy for elderly users
+- It also lists other routes: 2025 pay-day service points at POSB, NBS and ZimPost, home visits for bedridden pensioners, and the diaspora email route. **[Research]**: [Herald](https://www.heraldonline.co.zw/attention-nssa-pensioners-no-certificate-no-cash-authority-sets-life-certificate-renewal-deadline/); [@nssazw on X](https://x.com/nssazw/status/1953000885283635632)
+- Linked from the home page, the top bar, "ID not found" and the failed-selfie screen. That last one is pre-filtered to the pensioner's district.
+
+### 4.4 Basic phone: USSD `*384*55#` **[Code]** `server/ussd.ts`, `public/ts/app.ts` → `viewUssd`
+
+- **Why:** low smartphone use among elderly pensioners is a known constraint, and contributors have asked NSSA for a USSD code. **[Research]** Econet already runs services over USSD, including its EcoChat AI assistant on *449#.
+- **What it does:** it **guides**, and never completes a proof of life, which still needs a face check. The menu has five options: status; book an agent home visit or an office; check that an agent is real (by ID number); ask a question (CAIMEx answer by SMS); report a problem (CAIMEx triage, with urgency set by code). An unknown phone number is asked for an ID or pension number first.
+- **How:** the server is stateless and uses the standard gateway format (`text = "1*2*1"` in, `CON`/`END` out). Menus are fixed text in English, Shona and Ndebele, at most 160 characters per screen. References come from the session and keys, so a repeated request gives the same reference. The demo uses an in-app feature-phone simulator with an SMS inbox. Bookings and reports appear on the agent dashboard.
+- **[Design choice]:** we built a simulator rather than connecting a gateway sandbox, to keep the demo reliable. The endpoint format means a real gateway can be connected later.
+
+### 4.5 Transparency features **[Code]** `server.ts`
 
 - **`GET /api/health`** reports whether CAIMEx is configured and reachable, which model chains are in use, and the prompt version.
 - **`GET /api/ai-log`** returns the record of CAIMEx calls: task, model, latency and outcome, with **no payloads**. The agent dashboard shows it under **CAIMEx activity**.
@@ -114,7 +129,7 @@ The main constraints it identified were **NSSA buy-in** and **low smartphone use
 
 CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:2052/v1`) **[Hackathon]**. The hackathon's tertiary judging criteria give **CAIMEx integration and prompt design the most weight (25%)**. The other criteria are real-world usefulness (20%), technical execution and reliability (20%), frontend (15%), safety (10%) and presentation (10%) **[Hackathon]**.
 
-**The core design rule** is that **the model extracts or explains, and deterministic code decides** **[Code]** `server/prompts.ts`, header comment. All prompts are in that file and carry a version number (`PROMPT_VERSION = "2026-12-04.2"`), which the UI displays.
+**The core design rule** is that **the model extracts or explains, and deterministic code decides** **[Code]** `server/prompts.ts`, header comment. All prompts are in that file and carry a version number (`PROMPT_VERSION = "2026-12-05.2"`), which the UI displays.
 
 ### 5.1 ID card reader (vision) **[Code]** `server/prompts.ts` → `ID_EXTRACT_SYSTEM`; `server/logic.ts` → `compareIdToRecord`
 
@@ -175,7 +190,8 @@ CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:
 ### 5.3 Help assistant (text, multilingual) **[Code]** `server/prompts.ts` → `assistSystem`
 
 - It is called "LifeCheck Helper". It replies in **English, Shona or Ndebele**, matching the language the pensioner writes in. Replies are short and warm, at most 5 sentences, with numbered steps.
-- It knows the pensioner's current status from the system, plus the service rules: the 12-month validity, the 60-day grace period, what to try if the selfie fails, and the branch and field-agent options.
+- It knows the pensioner's current status and home district from the system, plus the service rules: the 12-month validity, the 60-day grace period, what to try if the selfie fails, and the branch and field-agent options.
+- It also gets the **office list** from `shared/places.ts` (the same list as the "Find an office" screen) and may name only those places. It must say when a street address is unconfirmed. Tested live: asked in Shona about Gweru, it answered in Shona with the Gweru address. Asked about Chiredzi (not on the list), it said so and pointed to Masvingo instead of inventing an office.
 - **Safety rules:**
   - It **never asks for a PIN, password, OTP or card number**, and it warns about scams if someone else asks for them.
   - It never promises a payment.
@@ -191,7 +207,12 @@ CAIMEx is Econet's OpenAI-compatible AI gateway (`https://caimex.econetai.co.zw:
 - Messages are plain text, with a maximum of 300 characters and no emojis.
 - **A validator checks every message.** The reference, date and helpline must appear **exactly as given**, and links are rejected. If a message fails, the model gets one repair attempt, and after that an English template is used.
 
-### 5.5 Reliability pipeline **[Code]** `server/caimex.ts`, `.env.example`
+### 5.5 USSD answer and report triage (text) **[Code]** `server/prompts.ts` → `ussdAnswerSystem`, `REPORT_TRIAGE_SYSTEM`; `server/logic.ts` → `validateUssdAnswer`, `triageRules`, `reportUrgency`
+
+- **Answer by SMS:** the help assistant's prompt, plus basic-phone rules (no buttons or links, point to `*384*55#`, at most 280 characters). A validator rejects links, over-long text and any answer asking for a PIN, OTP or card number. Otherwise the FAQ is used, rewritten for SMS. Tested live: a Shona question from a pensioner whose payments are paused got a Shona answer naming the Bulawayo office in about 5 seconds.
+- **Report triage:** the model returns only `{category, summary}`, and the report text is fenced as untrusted. **Code sets the urgency**: someone else collecting, a PIN request or a suspicious agent are urgent. Keyword rules are the fallback. Tested live: "a man came saying he is from nssa and wants my ecocash pin" was classified as `asked_for_pin`, which code marks urgent.
+
+### 5.6 Reliability pipeline **[Code]** `server/caimex.ts`, `.env.example`
 
 Every JSON task goes through the same steps:
 1. Request in **JSON mode**.
@@ -218,7 +239,7 @@ Around that pipeline:
 | Principle | How it is implemented | Where |
 |---|---|---|
 | **Humans decide** | The AI can't approve anyone or block anyone. Medium and high risk go to a human review queue, and **payments are not paused during review**, because wrongly cutting off an elderly person is the worst outcome. | `server/logic.ts` → `mergeRisk`; `server/prompts.ts` |
-| **Faces stay on the device** | Liveness and face matching run in the browser with face-api.js. No face image is sent to CAIMEx. | `public/ts/liveness.ts` |
+| **Faces stay on the device** | Liveness and face matching run in the browser with MediaPipe and face-api.js. No face image is sent to CAIMEx. | `public/ts/liveness.ts` |
 | **Data minimisation** | The risk model sees derived signals only. ID photos are read and then discarded. ID numbers are masked in responses. | `server/logic.ts` → `computeSignals`, `maskId` |
 | **The API key stays on the server** | The browser only calls `/api/*`. The key is in `.env`, which is listed in `.gitignore`. | `server.ts`, `server/env.ts` |
 | **Resistance to prompt injection** | Text on ID cards and pensioner chat messages are explicitly marked as untrusted data in the prompts. A live injection attempt on the help assistant was refused. | `server/prompts.ts`; `README.md` "Testing" |
@@ -235,12 +256,13 @@ Around that pipeline:
 ```
 Browser (public/)                          Node server (server.ts)               CAIMEx gateway
 ──────────────────                         ───────────────────────               ──────────────
-face-api.js liveness   ── on device ──┐
+MediaPipe + face-api  ── on device ──┐
 (blink/turn/smile, 128-d face match)  │
                                       ├─▶ POST /api/id-check ──▶ vision model ──▶ JSON fields
                                       ├─▶ POST /api/risk     ──▶ text model   ──▶ JSON risk
                                       ├─▶ POST /api/assist   ──▶ text model   ──▶ reply
-                                      └─▶ POST /api/sms      ──▶ text model   ──▶ JSON sms
+                                      ├─▶ POST /api/sms      ──▶ text model   ──▶ JSON sms
+USSD simulator (basic phone) ─────────┴─▶ POST /api/ussd     ──▶ menu in code; text model ──▶ SMS answer, report triage
                                           GET  /api/health, /api/ai-log (transparency)
 ```
 
@@ -273,6 +295,7 @@ face-api.js liveness   ── on device ──┐
    - Click **Demo: matching card**, and it shows ✅.
 4. **Capture the face.** Show the AI risk review with its cited signals and GPS. Submit and show the SMS.
 5. **Show the human review queue** and the **CAIMEx activity** log.
+6. **Basic phone:** open **USSD**, call as Grace and dial `*384*55#`. Pick Shona and check the status (*paused*). Ask a question in Shona, and the CAIMEx SMS arrives. Check agent `5555` to see the scam warning. The booking and report show on the agent dashboard.
 
 ---
 
@@ -284,7 +307,7 @@ face-api.js liveness   ── on device ──┐
 | The reference face is enrolled at the first check | The reference face comes from the national ID photo |
 | On-device challenge-response liveness | A certified presentation-attack-detection (PAD) SDK added |
 | Shona and Ndebele prompts written by the team | Checked by native speakers |
-| Web app only | USSD/SMS channels for feature phones. Our research found these matter more than polished portals, and that contributors have already asked NSSA for USSD. **[Research]** |
+| USSD menu in an in-app simulator; SMS shown in the simulator | A registered short code through a USSD gateway, and real SMS delivery. Our research found these channels matter more than polished portals, and that contributors have already asked NSSA for USSD. **[Research]** |
 | Simulated SMS | A real SMS gateway |
 | No NSSA involvement | NSSA buy-in, which our research names as the main constraint **[Research]** |
 
@@ -300,7 +323,8 @@ face-api.js liveness   ── on device ──┐
 
 ### Third-party tools
 - **CAIMEx (Econet):** AI models (`deepseek-v4-flash`, `qwen-qwen3.5-122b-a10b-gptq-int4`, `caimex/auto`)
-- **[@vladmandic/face-api](https://github.com/vladmandic/face-api)** (MIT): on-device face detection, landmarks, expressions and descriptors
+- **[MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker)** (Google, Apache-2.0): on-device face mesh and blendshapes for the liveness challenges
+- **[@vladmandic/face-api](https://github.com/vladmandic/face-api)** (MIT): on-device face descriptors for face matching, and the fallback liveness engine
 - **[qrcodejs](https://github.com/davidshimjs/qrcodejs)** (MIT): the badge QR code
 - **Claude Code (Anthropic):** AI coding assistant used during development
 

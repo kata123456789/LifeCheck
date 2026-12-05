@@ -7,6 +7,29 @@ export type Lang = "en" | "sn" | "nd";
 export type Loose<T> = T extends (infer U)[] ? Loose<U>[] : T extends object ? { [K in keyof T]?: Loose<T[K]> } : T;
 
 // ---------------------------------------------------------------------------
+// Registry (shared/registry.ts): mock pensioners and agents
+// ---------------------------------------------------------------------------
+export interface Pensioner {
+  id: string;
+  pensionNo: string;
+  name: string;
+  dob: string;
+  district: string;
+  phone: string;
+  payPoint: string;
+  lastVerified: string;
+}
+
+export interface Agent {
+  id: string;
+  pin: string;
+  name: string;
+  branch: string;
+  lat: number;
+  lng: number;
+}
+
+// ---------------------------------------------------------------------------
 // AI provenance (shown as a tag next to every AI-produced result)
 // ---------------------------------------------------------------------------
 export type AiSource = "caimex" | "fallback" | "template" | "offline";
@@ -198,6 +221,8 @@ export interface AssistContext {
   status?: StatusCode;
   due?: string;
   suspendOn?: string;
+  /** The pensioner's home district, so the assistant can name the nearest office. */
+  district?: string;
 }
 
 export interface AssistRequest {
@@ -235,4 +260,90 @@ export interface SmsResponse {
   sms: string;
   english?: string;
   ai: AiMeta;
+}
+
+// ---------------------------------------------------------------------------
+// Offices and branches (shared/places.ts)
+// ---------------------------------------------------------------------------
+export type PlaceKind = "nssa_office" | "partner_branch";
+
+export interface Place {
+  id: string;
+  kind: PlaceKind;
+  name: string;
+  town: string;
+  province: string;
+  /** Street address, when a source confirmed one. */
+  address?: string;
+  /** Town-centre coordinates, for sorting by distance only. */
+  lat: number;
+  lng: number;
+  /** Mock LifeCheck partner branch, not a real bank branch. */
+  demo?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/ussd (USSD channel for feature phones; see server/ussd.ts)
+// ---------------------------------------------------------------------------
+/** Same shape a USSD gateway sends: every key pressed so far, joined with "*". */
+export interface UssdRequest {
+  sessionId: string;
+  phoneNumber: string;
+  /** "" on dial, then e.g. "1", "1*2", "1*2*1". */
+  text: string;
+  /** Demo only: last verification per pensioner ID from the web app's storage, so both channels agree. */
+  known?: Record<string, string>;
+  /** false: reply at once and skip the CAIMEx follow-up (the caller sends the same request again with wait=true
+   *  to get the SMS), so the screen updates as fast as a real gateway. Default true. */
+  wait?: boolean;
+}
+
+export interface UssdSms {
+  to: string;
+  text: string;
+  ai: AiMeta;
+}
+
+export type ReportCategory = "someone_else_collecting" | "asked_for_pin" | "fake_agent" | "lost_id" | "payment_problem" | "other";
+export type ReportUrgency = "urgent" | "normal";
+
+/** What the triage model must return (validated by validateTriage). */
+export type ReportTriage = {
+  category: ReportCategory;
+  summary: string;
+};
+
+export interface UssdBooking {
+  ref: string;
+  kind: "home_visit" | "office";
+  pensionerId: string;
+  pensionerName: string;
+  phone: string;
+  district: string;
+  place?: string;
+  at: string;
+}
+
+export interface UssdReport {
+  ref: string;
+  pensionerId: string;
+  pensionerName: string;
+  phone: string;
+  text: string;
+  category: ReportCategory;
+  /** Decided by code from the category, never by the model. */
+  urgency: ReportUrgency;
+  summary: string;
+  at: string;
+  ai: AiMeta;
+}
+
+export interface UssdResponse {
+  /** "CON ..." keeps the session open, "END ..." closes it (gateway convention). */
+  reply: string;
+  sms: UssdSms[];
+  booking?: UssdBooking;
+  report?: UssdReport;
+  /** True when wait=false skipped an SMS answer or report triage that is still to come. */
+  pending?: boolean;
 }

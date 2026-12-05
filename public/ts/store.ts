@@ -1,7 +1,7 @@
 // Tiny persistence layer. Uses localStorage so both modes (self-service and
 // agent) share one "backend" in the same browser during a demo.
-import type { StatusCode } from "../../shared/types.ts";
-import { PENSIONERS, VALID_DAYS, GRACE_DAYS } from "./data.ts";
+import type { StatusCode, UssdBooking, UssdReport, UssdSms } from "../../shared/types.ts";
+import { PENSIONERS, pensionerById, statusFrom } from "../../shared/registry.ts";
 import type { Pensioner, SmsLog, VerificationRecord } from "./types.ts";
 
 const KEY = "lifecheck.v1";
@@ -11,6 +11,7 @@ interface State {
   faces: Record<string, number[]>;
   sms: SmsLog[];
   faceFailures?: Record<string, number>;
+  ussd?: { bookings: UssdBooking[]; reports: UssdReport[]; sms: (UssdSms & { at: string })[] };
 }
 
 const fresh = (): State => ({ verifications: [], faces: {}, sms: [] });
@@ -36,11 +37,7 @@ export function resetDemo(): void {
 
 const norm = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
-export function findPensioner(query: string): Pensioner | null {
-  const q = norm(query);
-  if (!q) return null;
-  return PENSIONERS.find((p) => norm(p.id) === q || norm(p.pensionNo) === q) || null;
-}
+export const findPensioner = (query: string): Pensioner | null => pensionerById(query);
 
 export function searchPensioners(query: string): Pensioner[] {
   const q = query.trim().toLowerCase();
@@ -56,8 +53,6 @@ export function lastVerification(p: Pensioner): VerificationRecord | null {
   return v.length ? v[v.length - 1] : null;
 }
 
-const DAY = 86400000;
-
 export interface PensionStatus {
   code: StatusCode;
   last: Date;
@@ -69,13 +64,7 @@ export interface PensionStatus {
 export function statusOf(p: Pensioner, now = new Date()): PensionStatus {
   const lv = lastVerification(p);
   const last = lv ? new Date(lv.timestamp) : new Date(p.lastVerified);
-  const due = new Date(last.getTime() + VALID_DAYS * DAY);
-  const suspendOn = new Date(due.getTime() + GRACE_DAYS * DAY);
-  let code: StatusCode = "valid";
-  if (now > suspendOn) code = "suspended";
-  else if (now > due) code = "overdue";
-  else if (due.getTime() - now.getTime() < 30 * DAY) code = "due";
-  return { code, last, due, suspendOn, lastRecord: lv };
+  return { ...statusFrom(last, now), last, lastRecord: lv };
 }
 
 export function getFace(pensionerId: string): number[] | null {
@@ -135,3 +124,31 @@ export function updateVerification(ref: string, patch: Partial<VerificationRecor
 export function pendingReviews(): VerificationRecord[] {
   return state.verifications.filter((v) => v.review?.status === "pending").reverse();
 }
+
+// ---- USSD channel (basic phones) -------------------------------------------
+const ussdState = () => (state.ussd ||= { bookings: [], reports: [], sms: [] });
+
+/** Last verification per pensioner, sent with USSD requests so both channels show the same status. */
+export function lastVerifiedMap(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const p of PENSIONERS) { const v = lastVerification(p); if (v) out[p.id] = v.timestamp; }
+  return out;
+}
+
+export function addUssdBooking(b: UssdBooking): void {
+  const u = ussdState();
+  if (!u.bookings.some((x) => x.ref === b.ref)) u.bookings.push(b);
+  save();
+}
+export function addUssdReport(r: UssdReport): void {
+  const u = ussdState();
+  if (!u.reports.some((x) => x.ref === r.ref)) u.reports.push(r);
+  save();
+}
+export function addUssdSms(m: UssdSms): void {
+  ussdState().sms.push({ ...m, at: new Date().toISOString() });
+  save();
+}
+export const ussdSmsFor = (phone: string) => ussdState().sms.filter((m) => m.to === phone).reverse();
+export const ussdBookings = () => [...ussdState().bookings].reverse();
+export const ussdReports = () => [...ussdState().reports].reverse();

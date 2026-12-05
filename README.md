@@ -25,7 +25,7 @@ Camera access needs `localhost` or HTTPS. To test on a phone, use a tunnel such 
 
 Without a key the deployed app still works, using its rules-based fallbacks.
 
-## The two modes
+## The two modes, plus a basic-phone channel
 
 **Pensioner self-service (web or mobile)**
 1. Enter a National ID or pension number.
@@ -45,17 +45,35 @@ Without a key the deployed app still works, using its rules-based fallbacks.
 
 Cases that are not low risk go to a **human review queue**.
 
+**Find an office (`#/places`, "Offices" in the top bar)**
+- Lists the 17 NSSA offices we could confirm (head office, regional and sub offices) with street addresses where a source gave one, plus the demo partner bank branches. Filter by type, or search by town or province.
+- **Show the nearest to me** sorts by distance using the phone's location. The location stays in the browser and is never sent to the server.
+- "Other ways to renew": the pay-day service points NSSA ran at POSB, NBS and ZimPost branches in 2025, home visits for bedridden pensioners, and the diaspora email route.
+- The list lives in [`shared/places.ts`](shared/places.ts). The page, the help assistant's prompt and the offline FAQ all read from it, so they always agree. Sources: NSSA's contacts page and 2025 life-certificate notices, plus a public business directory (about 2019) for some street addresses, checked 5 December 2026. Offices with no confirmed street address say so instead of guessing.
+
+**Basic phone: USSD `*384*55#` (`#/ussd`, "USSD" in the top bar)**
+
+For pensioners with a phone that has no camera and no internet. USSD **guides**; it never completes a proof of life, because that needs a face check.
+- **1 My status:** up to date, due, overdue or paused, with the date. If action is needed, it offers to book a visit.
+- **2 Book a visit:** an agent visits the pensioner's home, or they pick one of the 3 nearest offices to their district. They get a reference by SMS, and are told that a real agent will quote it and never asks for a PIN.
+- **3 Is this agent real?:** type the ID from the person at the door (for example `1021`). The menu confirms the agent's name and branch, or warns that it is a scam.
+- **4 Ask a question:** CAIMEx answers by SMS in the pensioner's language.
+- **5 Report a problem:** CAIMEx sorts the report into a category, and code decides the urgency. Fraud and scam reports are urgent. The SMS says the pension is **not paused**. Agents see bookings and reports on their dashboard.
+- Unknown phone number (for example a relative's phone): the menu asks for the ID or pension number first.
+- The in-app simulator is a feature phone with a keypad and an SMS inbox. The server speaks the standard USSD gateway format: `text` holds every key pressed so far (`1*2*1`), and replies start with `CON` (wait for input) or `END`. A real gateway (such as Africa's Talking, or Econet's own) could therefore call `POST /api/ussd` with only a form-encoding adapter. Menus are fixed text in 3 languages, with at most 160 characters per screen (enforced by a test). The AI never writes menu text.
+
 ## Architecture
 
 ```
 Browser (public/)                          Node server (server.ts)               CAIMEx gateway
 ──────────────────                         ───────────────────────               ──────────────
-face-api.js liveness   ── on device ──┐
+MediaPipe + face-api  ── on device ──┐
 (blink/turn/smile, 128-d face match)  │
                                       ├─▶ POST /api/id-check ──▶ vision model ──▶ JSON fields
                                       ├─▶ POST /api/risk     ──▶ text model   ──▶ JSON risk
                                       ├─▶ POST /api/assist   ──▶ text model   ──▶ reply
-                                      └─▶ POST /api/sms      ──▶ text model   ──▶ JSON sms
+                                      ├─▶ POST /api/sms      ──▶ text model   ──▶ JSON sms
+USSD simulator (basic phone) ─────────┴─▶ POST /api/ussd     ──▶ menu in code; text model ──▶ SMS answer, report triage
                                           GET  /api/health, /api/ai-log (transparency)
 ```
 
@@ -83,7 +101,9 @@ All prompts are in [`server/prompts.ts`](server/prompts.ts). They are versioned 
 |---|---|---|---|
 | **ID card reader** | ID photo | Strict JSON with fixed values: `document_type`, `id_number`, names, `date_of_birth`, `legibility`, `screen_or_photocopy_suspected`, `quality_issues[]` | **Code decides** whether the card matches the record: normalised ID, fuzzy names (tolerates OCR errors like 0↔O), exact date of birth. Returns the ID number masked. Never stores the photo. |
 | **Fraud risk reviewer** | **Derived signals only**: distance from branch, agent verification rate, earlier face mismatches, liveness mode, age, lapse length, time of day | JSON with `risk_level`, `risk_score`, cited `reasons[]`, `recommended_action ∈ {approve, human_review}`, `reviewer_summary` | A points-based rule engine sets a **floor**: the AI can raise risk but never lower it. Anything not low goes to a human. Reasons that cite a signal that doesn't exist are flagged "ungrounded". |
-| **Help assistant** | Chat, plus the pensioner's status | Plain text in English, Shona or Ndebele | Limited to pension topics. Never asks for a PIN or OTP and warns about PIN scams. Never promises payments. Chat history is cleaned (no system roles, length limits). |
+| **Help assistant** | Chat, plus the pensioner's status and home district, plus the office list from `shared/places.ts` | Plain text in English, Shona or Ndebele | Limited to pension topics. Never asks for a PIN or OTP and warns about PIN scams. Never promises payments. May only name offices on the list, and must say when a street address is unconfirmed. Chat history is cleaned (no system roles, length limits). The offline FAQ answers "where is the office in Gweru?" (also with Shona/Ndebele locatives like *kuGweru*, *eGwanda*) from the same list, and the PIN-scam warning always takes priority. |
+| **USSD answer** | A question typed on a keypad, plus the pensioner's status and district | `{ "sms": string }`, at most 280 characters | Same rules as the help assistant, plus the limits of a basic phone (no buttons or links; point to `*384*55#`). Validator rejects links, over-long text and any answer that asks for a PIN, OTP or card number. Fallback: the FAQ, rewritten for SMS. |
+| **Report triage** | A problem report typed on a keypad, fenced as untrusted data | `{ "category": one of 6, "summary": string }` | **Code sets the urgency** from the category: someone else collecting, a PIN request or a suspicious agent are urgent. The model only classifies. Fallback: keyword rules (English, Shona, Ndebele cues). |
 | **SMS writer** | Facts (reference, due date, helpline) | `{ "sms": string }` | Validator requires the reference, date and helpline **exactly as given** and rejects links. If validation fails, the model gets one repair attempt, then an English template is used. |
 
 All JSON tasks share the same pipeline:
@@ -115,16 +135,18 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
 3. **Agent:** log in as `AG-1021` with PIN `1234`. Open Tendai Moyo and click **Demo: wrong card**. CAIMEx reads it and the mismatch is caught. Then click **Demo: matching card** and it shows ✅. The model correctly spots that the demo card is a specimen. For demo cards only, the UI relaxes that warning and says so. Field matching is never relaxed.
 4. Capture the face. Show the **AI risk review** with cited signals and GPS attached. Submit and show the SMS.
 5. Show the **human review queue** and the **CAIMEx activity** log.
+6. **Basic phone:** open **USSD**, call as Grace, and dial `*384*55#`. Press `2` (Shona), then `1` for status (*payments paused*). Then `0`, `4`, and type *"mari yangu yakamiswa ndoita sei"*. The screen ends at once, and a Shona SMS answer from CAIMEx arrives in the inbox. Dial again: `1`, `3`, `5555` shows a fake-agent warning. Back on the agent dashboard, the booking and report appear under **From basic phones**.
 
 ## Testing
 
-- **Unit tests** cover the ID comparison (including OCR typos such as 0↔O), risk signals and rules, the guardrail merge, the SMS fact validator, the FAQ fallback and chat cleaning.
+- **Unit tests** cover the ID comparison (including OCR typos such as 0↔O), risk signals and rules, the guardrail merge, the SMS fact validator, the FAQ fallback (including office lookups), the office directory (distance sorting, town matching) and chat cleaning.
 - **Mock-gateway tests** (`test/caimex.test.ts`) start a fake CAIMEx gateway and check:
   - model fallback after a 5xx error
   - JSON repair
   - retry with a bigger token budget when a reasoning model runs out
   - the task time limit
   - that no payloads are logged
+- **USSD tests** (`test/ussd.test.ts`) walk every menu path in all 3 languages and check that every screen starts with `CON`/`END`, fits in 160 characters, and has no unfilled placeholders. They also cover invalid input, unregistered phone numbers, agent checks and the triage rules. `test/ussd-ai.test.ts` uses a mock gateway to check that an answer asking for a PIN is rejected and the fallback is sent, and that triage falls back to rules when the gateway is down.
 - **Live tests:** we ran all four tasks against the real gateway, including a prompt-injection attempt on the help assistant, which it refused.
 
 ## Credits (what we built vs. what we used)
@@ -134,15 +156,20 @@ Every call is logged with task, model, latency and outcome, but no payloads. The
   - the TypeScript server, the shared API types, the CAIMEx client (retry, fallback, repair, time limit), all prompts, validators, risk rules and guardrails
   - the tests
 - **CAIMEx (Econet)** provides the AI models listed above.
-- **[@vladmandic/face-api](https://github.com/vladmandic/face-api)** (MIT) supplies the on-device face detection, landmarks, expressions and descriptors, together with its pretrained models.
+- **[MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker)** (Google, Apache-2.0) supplies the on-device 478-point face mesh and blendshapes (eye blink, smile) that drive the liveness challenges.
+- **[@vladmandic/face-api](https://github.com/vladmandic/face-api)** (MIT) supplies the 128-d face descriptors for face matching (and runs the challenges if MediaPipe can't load), together with its pretrained models.
 - **[qrcodejs](https://github.com/davidshimjs/qrcodejs)** (MIT) draws the QR code on the badge.
 - **[Lucide](https://lucide.dev)** (ISC) supplies the interface icons, and **[Inter](https://rsms.me/inter/)** (OFL) is the typeface, served by Google Fonts.
+- **Photos** from [Unsplash](https://unsplash.com) (Unsplash License), stored in `public/img/`: home hero by Christer Gundersen (Uganda); smartphone card by angga; branch card by Centre for Ageing Better; keypad phone by Fotografia Lui Vlad; community banner by Random Institute (Kenema, Sierra Leone); "How it works" by SHIMO yann (Ruhango, Rwanda).
+- **Design reference:** the layout (cream page card, large teal headings, pill buttons, teal mobile menu) is inspired by a website concept for Life Care, a South Australian aged-care provider. LifeCheck uses its own name and logo.
 - **AI coding assistant:** we built this with help from Claude Code (Anthropic).
 - **Data:** every pensioner, agent, phone number and ID number is fictional sample data. The demo ID cards are generated on screen and labelled "SPECIMEN — NOT A GOVERNMENT DOCUMENT".
 - **Secrets:** the API key lives only in `.env`, which is listed in `.gitignore`. It never appears in the code, in prompts or in the browser.
 
 ## Known limitations
 
+- **Office list.** NSSA's website blocks automated fetches, so the office list was assembled from search results quoting it and may be incomplete. Coordinates are town centres, good enough for sorting by distance, not for navigation (the Directions button searches the address instead).
 - **Mock data.** Records are kept in the browser (`localStorage`). In production they would come from NSSA's records through an API, and the reference face would come from the national ID photo.
-- **Translations.** The Shona and Ndebele screen text (`public/ts/i18n.ts`) and liveness prompts were written by the team and need checking by a native speaker.
+- **USSD is simulated.** The menu runs behind `POST /api/ussd` in the standard gateway format, but no real short code is registered, and SMS messages appear in the simulator's inbox instead of being sent. Going live needs a gateway account, a short code from the network operator and an SMS sender. Bookings and reports are stored in the browser, like the rest of the demo data.
+- **Translations.** The Shona and Ndebele screen text (`public/ts/i18n.ts`), the USSD menus (`server/ussd.ts`) and liveness prompts were written by the team and need checking by a native speaker.
 - **Spoofing.** On-device liveness is a challenge-response check, not certified presentation-attack detection. A production system would add a certified PAD SDK.

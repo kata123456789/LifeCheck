@@ -1,25 +1,8 @@
 // Browser-side domain types. Type-only: erased when served, never fetched.
-import type { Channel, Gps, IdDocumentStatus, Offline, RiskResponse } from "../../shared/types.ts";
+import type { Agent, Channel, Gps, IdDocumentStatus, Offline, RiskResponse } from "../../shared/types.ts";
 
-export interface Pensioner {
-  id: string;
-  pensionNo: string;
-  name: string;
-  dob: string;
-  district: string;
-  phone: string;
-  payPoint: string;
-  lastVerified: string;
-}
-
-export interface Agent {
-  id: string;
-  pin: string;
-  name: string;
-  branch: string;
-  lat: number;
-  lng: number;
-}
+// Registry types live in shared/types.ts (the server uses them for USSD).
+export type { Agent, Pensioner } from "../../shared/types.ts";
 
 /** The logged-in agent kept in sessionStorage (no PIN). */
 export type AgentSession = Omit<Agent, "pin">;
@@ -27,7 +10,11 @@ export type AgentSession = Omit<Agent, "pin">;
 export type Challenge = "blink" | "left" | "right" | "smile" | "center";
 
 export interface LivenessMetrics {
+  /** Which on-device face engine ran the challenges. */
+  engine?: "mediapipe" | "faceapi";
   frames?: number;
+  /** Deepest eye closure during the blink, as a fraction of the open-eye level (lower = more closed). */
+  blinkDepth?: number | null;
   blinkMinEar?: number | null;
   maxYawLeft?: number;
   maxYawRight?: number;

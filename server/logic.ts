@@ -2,9 +2,10 @@
 // guardrails and fallbacks. Pure functions — covered by test/logic.test.ts.
 import type {
   AiRisk, ChatMessage, IdComparison, IdExtract, IdFieldCheck, IdVerdict, Loose, MergedRisk, PensionRecord,
-  RiskContext, RiskLevel, RiskReason, RiskSignals, RulesRisk, SmsFacts, SmsKind,
+  RiskContext, RiskLevel, RiskReason, RiskSignals, RulesRisk, SmsFacts, SmsKind, ReportCategory, ReportTriage, ReportUrgency,
 } from "../shared/types.ts";
 import type { Validator } from "./caimex.ts";
+import { NSSA_PHONE, placesNamedIn } from "../shared/places.ts";
 
 // ---------------------------------------------------------------------------
 // Generic helpers
@@ -252,10 +253,23 @@ const FAQ: [RegExp, string][] = [
   [/fail|not work|error|camera|selfie/i, "If the selfie check fails: 1. Face a window or a bright light. 2. Remove hat or sunglasses. 3. Ask someone to hold the phone. If it still fails, visit any partner bank branch and an agent will help you."],
   [/stop|suspend|paus|not paid|no money/i, "Payments pause if proof of life is not done within 60 days after the due date. Complete your proof of life now and payments restart from the next pay cycle."],
   [/when|due|date|expire/i, "Proof of life is needed once every 12 months. Your due date is shown on the screen after you enter your ID."],
-  [/branch|agent|bank|visit/i, "You can visit any partner bank branch. An agent will check your ID card and take a live photo. Field agents also visit rural areas."],
+  [/office|branch|agent|bank|visit|near/i, "You can visit any NSSA office or partner bank branch. Bring your original ID and a photocopy. Tap \"Find an office\" at the top of the screen to see the nearest one. Field agents also visit rural areas."],
 ];
+/** "Where is the office in Gweru?" -> the places in that town (or province), from shared/places.ts. */
+function placesAnswer(message: string): string | null {
+  if (!/office|branch|where|near|visit|go to|hofisi|bhanga|ihhovisi|ibhanga|kupi|kuphi|ngaphi/i.test(message)) return null;
+  const found = placesNamedIn(message);
+  if (!found.length) return null;
+  const lines = found.slice(0, 3).map((p) => `${p.name}${p.demo ? " (demo partner branch)" : ""}, ${p.town}: ${p.address ?? "street address not confirmed, call first"}.`);
+  return `${lines.join(" ")} NSSA phone: ${NSSA_PHONE}. Bring your original ID and a photocopy. Tap "Find an office" at the top of the screen to see all places.`;
+}
+
 export function faqAnswer(message: string): string {
-  for (const [re, a] of FAQ) if (re.test(message)) return a;
+  const [scam, ...rest] = FAQ; // the PIN/scam warning always comes first
+  if (scam[0].test(message)) return scam[1];
+  const where = placesAnswer(message);
+  if (where) return where;
+  for (const [re, a] of rest) if (re.test(message)) return a;
   return "I can help with proof of life and pension payments. You can ask why payments stopped, what to do if the selfie fails, or where to get help. Helpline: 0800 000 000 (free).";
 }
 
@@ -266,3 +280,56 @@ export function sanitizeChat(messages: unknown): ChatMessage[] {
     .slice(-8)
     .map((m) => ({ role: m.role, content: m.content.slice(0, 600) }));
 }
+
+// ---------------------------------------------------------------------------
+// 5. USSD channel: SMS answer validation, report triage (code decides urgency)
+// ---------------------------------------------------------------------------
+/** Catches an answer that asks the pensioner for a secret (the model must never do this). */
+const ASKS_FOR_SECRET = /\b(send|give|share|tell|enter|type|reply with)\b[^.]{0,30}\b(pin|password|otp|card number)\b/i;
+
+export const validateUssdAnswer: Validator = (o) => {
+  const sms = o.sms;
+  if (!isStr(sms) || !sms.trim()) return ["sms must be a non-empty string"];
+  const e: string[] = [];
+  if (sms.length > 300) e.push("sms longer than 300 characters");
+  if (/https?:\/\/|www\./i.test(sms)) e.push("sms must not contain links");
+  if (ASKS_FOR_SECRET.test(sms) && !/never|usape|ungaphi|ungapheni|do not|don't/i.test(sms)) e.push("sms must never ask for a PIN, password, OTP or card number");
+  return e;
+};
+
+/** The web FAQ fallback, adapted for SMS to a basic phone (no buttons to tap). */
+export function ussdFaqAnswer(question: string, ussdCode: string): string {
+  const a = faqAnswer(question)
+    .replace(/ ?Tap "Find an office"[^.]*\./g, ` Dial ${ussdCode} and choose 2 to book a visit.`)
+    .replace(/Your due date is shown on the screen after you enter your ID\./, `Dial ${ussdCode} and choose 1 to see your due date.`)
+    .replace(/1\. Face a window[^]*?help you\./, `Dial ${ussdCode} and choose 2 to book a visit.`)
+    .replace(/You can ask[^.]*\./, `Dial ${ussdCode} for your status or to book a visit.`);
+  return a.length > 300 ? `${a.slice(0, 297)}...` : a;
+}
+
+export const REPORT_CATEGORIES = ["someone_else_collecting", "asked_for_pin", "fake_agent", "lost_id", "payment_problem", "other"] as const satisfies readonly ReportCategory[];
+
+export const validateTriage: Validator = (o) => {
+  const e: string[] = [];
+  if (!oneOf(o.category, REPORT_CATEGORIES)) e.push(`category must be one of ${REPORT_CATEGORIES.join("|")}`);
+  if (!isStr(o.summary) || !o.summary.trim()) e.push("summary must be a non-empty string");
+  return e;
+};
+
+/** Keyword fallback when the model is unavailable (English, Shona and Ndebele cues). */
+export function triageRules(text: string): ReportTriage {
+  const t = text.toLowerCase();
+  const rules: [ReportCategory, RegExp][] = [
+    ["asked_for_pin", /\bpin\b|password|otp|\bcode\b|ecocash|card number/],
+    ["someone_else_collecting", /collect|taking my|took my|someone else|my money|mari yangu|imali yami|kutora|uthatha/],
+    ["fake_agent", /agent|fake|pretend|came to my|visited|called me|mumiriri|i-?ejenti/],
+    ["lost_id", /lost|stolen|\bid\b|ndarasa|ngilahlekelwe/],
+    ["payment_problem", /not paid|no payment|paus|stop|pension|amount|penjeni|impesheni|mari/],
+  ];
+  const hit = rules.find(([, re]) => re.test(t));
+  return { category: hit ? hit[0] : "other", summary: text.slice(0, 160) };
+}
+
+/** Fraud and scam reports are urgent. Decided here, in code, never by the model. */
+export const reportUrgency = (c: ReportCategory): ReportUrgency =>
+  c === "someone_else_collecting" || c === "asked_for_pin" || c === "fake_agent" ? "urgent" : "normal";

@@ -1,5 +1,5 @@
 import type {
-  AiMeta, AssistContext, Gps, IdCheckResponse, IdDocumentStatus, IdVerdict, Lang, Offline, RiskContext, RiskLevel, RiskResponse,
+  AiMeta, AssistContext, ReportCategory, UssdResponse, Gps, IdCheckResponse, IdDocumentStatus, IdVerdict, Lang, Offline, RiskContext, RiskLevel, RiskResponse,
 } from "../../shared/types.ts";
 import { AGENTS, PENSIONERS } from "./data.ts";
 import * as store from "./store.ts";
@@ -12,6 +12,8 @@ import {
 import { icon, hydrateIcons } from "./icons.ts";
 import { translate, type StringKey } from "./i18n.ts";
 import type { AgentSession, FaceDecision, LivenessPass, Pensioner, Review, VerificationRecord } from "./types.ts";
+import type { Place, PlaceKind } from "../../shared/types.ts";
+import { PLACES, NSSA_PHONE, nearest, matchesQuery } from "../../shared/places.ts";
 
 type Risk = RiskResponse | Offline | null;
 
@@ -60,6 +62,27 @@ function setView(html: string, again: (() => void) | null = null): void {
   app.innerHTML = html;
   app.focus({ preventScroll: true });
   window.scrollTo(0, 0);
+  animateIn();
+}
+
+// ---------------------------------------------------------------------------
+// Motion: each view's blocks rise in, one after another; blocks marked
+// .reveal fade up when they scroll into view. Off when the user prefers
+// reduced motion (styles.css also stops all animation then).
+// ---------------------------------------------------------------------------
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const revealer = "IntersectionObserver" in window
+  ? new IntersectionObserver((entries) => entries.forEach((e) => {
+      if (e.isIntersecting) { e.target.classList.add("in"); revealer?.unobserve(e.target); }
+    }), { rootMargin: "0px 0px -8% 0px", threshold: 0.12 })
+  : null;
+
+function animateIn(): void {
+  [...app.children].forEach((el, i) => (el as HTMLElement).style.setProperty("--i", String(Math.min(i, 6))));
+  app.classList.remove("entering");
+  void app.offsetWidth; // restart the animation
+  app.classList.add("entering");
+  $all(".reveal", app).forEach((el) => (revealer && !reducedMotion.matches ? revealer.observe(el) : el.classList.add("in")));
 }
 
 // Verification-flow chrome: step header with progress bar, result icon, privacy note.
@@ -157,12 +180,14 @@ const HELP_CHIPS: Record<Lang, string[]> = {
   en: ["Why were my payments stopped?", "The selfie isn't working", "Someone asked for my PIN"],
   sn: ["Nei mari yangu yakamiswa?", "Selfie hairikushanda", "Mumwe munhu andikumbira PIN yangu"],
   nd: ["Kungani imali yami imisiwe?", "I-selfie ayisebenzi", "Omunye ungicela i-PIN yami"],
+  // + translate(lang, "chipWhere"), added in renderHelp
 };
 
 function setHelpContext(p: Pensioner | null): void {
   if (!p) { help.ctx = {}; return; }
   const s = store.statusOf(p);
-  help.ctx = { firstName: firstName(p.name), status: s.code, due: fmtDate(s.due), suspendOn: fmtDate(s.suspendOn) };
+  help.ctx = { firstName: firstName(p.name), status: s.code, due: fmtDate(s.due), suspendOn: fmtDate(s.suspendOn), district: p.district };
+  placesState.homeTown = p.district;
 }
 
 function renderHelp(): void {
@@ -177,7 +202,7 @@ function renderHelp(): void {
     + (help.busy ? `<div class="msg msg-assistant typing">…</div>` : "");
   log.scrollTop = log.scrollHeight;
   const chips = $("#help-chips");
-  chips.innerHTML = HELP_CHIPS[lang].map((c) => `<button type="button" class="chip">${esc(c)}</button>`).join("");
+  chips.innerHTML = [...HELP_CHIPS[lang], t("chipWhere")].map((c) => `<button type="button" class="chip">${esc(c)}</button>`).join("");
   $all(".chip", chips).forEach((b) => b.addEventListener("click", () => askHelp(b.textContent ?? "")));
 }
 
@@ -330,7 +355,8 @@ function mountCapture(root: ParentNode, { facing = "user", onDone, onCancel }: C
 /** Compare against the enrolled reference face, or enroll on first use. */
 function faceDecision(pensionerId: string, res: LivenessPass): FaceDecision {
   if (res.simulated || !res.descriptor) {
-    return { verdict: "pass", label: "Face match not evaluated (simulated mode)", score: null, enrolled: false };
+    const why = res.simulated ? "simulated mode" : "face-matching model unavailable";
+    return { verdict: "pass", label: `Face match not evaluated (${why})`, score: null, enrolled: false };
   }
   const ref = store.getFace(pensionerId);
   if (!ref) {
@@ -464,28 +490,51 @@ function renderQr(root: ParentNode, rec: VerificationRecord): void {
 // ---------------------------------------------------------------------------
 function viewHome(): void {
   setHelpContext(null);
+  // Two lines of about equal length, like a display headline (second line indented)
+  const words = t("heroTitle").split(" ");
+  const total = words.join(" ").length;
+  let cut = 1;
+  for (let i = 1, len = words[0].length; i < words.length; len += words[i].length + 1, i++) {
+    if (Math.abs(total - 2 * len) < Math.abs(total - 2 * words.slice(0, cut).join(" ").length)) cut = i;
+  }
+  const arrow = icon("arrow-right", { size: 20 });
+  const photoCard = (href: string, img: string, alt: string, ico: string, title: string, text: string, cta: string) => `
+    <a class="card card-link photo-card reveal" href="${href}">
+      <span class="card-photo"><img src="img/${img}" alt="${esc(alt)}" loading="lazy" decoding="async" /></span>
+      <span class="card-body">
+        <span class="card-icon" aria-hidden="true">${icon(ico, { size: 22 })}</span>
+        <h2>${esc(title)}</h2>
+        <p>${esc(text)}</p>
+        <span class="card-cta">${esc(cta)} ${arrow}</span>
+      </span>
+    </a>`;
   setView(`
   <section class="hero">
-    <h1>${esc(t("heroTitle"))}</h1>
-    <p class="lead">${esc(t("heroLead"))}</p>
+    <h1 class="hero-title"><span>${esc(words.slice(0, cut).join(" "))}</span> <span class="indent">${esc(words.slice(cut).join(" "))}</span></h1>
+    <div class="hero-side">
+      <p>${esc(t("heroLead"))}</p>
+      <a class="btn btn-outline btn-pill" href="#/self">${esc(t("getStarted"))} ${arrow}</a>
+    </div>
   </section>
+  <figure class="hero-img">
+    <img src="img/hero.jpg" alt="An older woman smiling outdoors among trees" fetchpriority="high" />
+    <figcaption class="hero-chip">${icon("circle-check", { size: 20 })}<span>${esc(t("heroChip"))}</span></figcaption>
+  </figure>
   <section class="cards">
-    <a class="card card-link" href="#/self">
-      <span class="card-icon" aria-hidden="true">${icon("smartphone", { size: 24 })}</span>
-      <h2>${esc(t("selfTitle"))}</h2>
-      <p>${esc(t("selfText"))}</p>
-      <span class="card-cta">${esc(t("selfCta"))} ${icon("arrow-right", { size: 18 })}</span>
-    </a>
-    <a class="card card-link" href="#/agent">
-      <span class="card-icon" aria-hidden="true">${icon("landmark", { size: 24 })}</span>
-      <h2>${esc(t("agentTitle"))}</h2>
-      <p>${esc(t("agentText"))}</p>
-      <span class="card-cta">${esc(t("agentCta"))} ${icon("arrow-right", { size: 18 })}</span>
-    </a>
+    ${photoCard("#/self", "smartphone.jpg", "An older man smiling at his phone", "smartphone", t("selfTitle"), t("selfText"), t("selfCta"))}
+    ${photoCard("#/agent", "branch.jpg", "A smiling older woman in a local shop", "landmark", t("agentTitle"), t("agentText"), t("agentCta"))}
+    ${photoCard("#/ussd", "keypad.jpg", "A hand holding a basic keypad phone", "phone", t("ussdTitle"), t("ussdText"), t("ussdCta"))}
   </section>
-  <section class="how">
-    <h2>${esc(t("howTitle"))}</h2>
-    <ol>${t("how").map(([b, rest]) => `<li><strong>${esc(b)}</strong> ${esc(rest)}</li>`).join("")}</ol>
+  <a class="office-banner reveal" href="#/places">
+    <img src="img/community.jpg" alt="Older people gathered at a community meeting, smiling" loading="lazy" decoding="async" />
+    <span class="office-text"><span class="office-title">${esc(t("findOffice"))}</span><span class="office-go" aria-hidden="true">${arrow}</span></span>
+  </a>
+  <section class="how reveal">
+    <div class="how-photo"><img src="img/reading.jpg" alt="A grandmother reading at home" loading="lazy" decoding="async" /></div>
+    <div class="how-body">
+      <h2>${esc(t("howTitle"))}</h2>
+      <ol>${t("how").map(([b, rest]) => `<li><strong>${esc(b)}</strong> ${esc(rest)}</li>`).join("")}</ol>
+    </div>
   </section>`, viewHome);
 }
 
@@ -521,7 +570,7 @@ function viewSelf(): void {
     const p = store.findPensioner(pid.value);
     if (!p) {
       const err = $("#iderr");
-      err.textContent = t("idNotFound");
+      err.innerHTML = `${esc(t("idNotFound"))} <a href="#/places">${esc(t("findOffice"))}</a>`;
       err.hidden = false;
       return;
     }
@@ -629,8 +678,137 @@ function viewFail(p: Pensioner, face: FaceDecision, back: string): void {
       <button class="btn btn-primary" id="retry">${tr("tryAgain")}</button>
       <a class="btn btn-ghost" href="${back}">${tr("back")}</a>
     </div>
+    ${agent ? "" : `<p><a href="#/places?town=${encodeURIComponent(p.district)}">${icon("map-pin", { size: 16 })} ${esc(t("findOffice"))}</a></p>`}
   </section>`, agent ? null : () => viewFail(p, face, back));
   $("#retry").addEventListener("click", () => (agent ? viewAgentPensioner(p) : viewSelfCapture(p)));
+}
+
+// ---------------------------------------------------------------------------
+// Find an office: NSSA offices + partner bank branches (shared/places.ts)
+// ---------------------------------------------------------------------------
+type PlaceFilter = "all" | PlaceKind;
+const placesState: {
+  filter: PlaceFilter;
+  query: string;
+  /** Device location; never leaves the browser. */
+  here: { lat: number; lng: number } | null;
+  locating: boolean;
+  locError: boolean;
+  /** District of the last pensioner looked up, shown first as "Your area". */
+  homeTown: string;
+} = { filter: "all", query: "", here: null, locating: false, locError: false, homeTown: "" };
+
+const KIND_ORDER: Record<PlaceKind, number> = { nssa_office: 0, partner_branch: 1 };
+const mapsUrl = (p: Place) =>
+  `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([p.name, p.address, p.town, "Zimbabwe"].filter(Boolean).join(", "))}`;
+
+function sortedPlaces(): (Place & { km?: number })[] {
+  const st = placesState;
+  const shown = PLACES.filter((p) => (st.filter === "all" || p.kind === st.filter) && matchesQuery(p, st.query));
+  if (st.here) return nearest(st.here, shown);
+  const home = st.homeTown.toLowerCase();
+  return shown
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => Number(b.p.town.toLowerCase() === home) - Number(a.p.town.toLowerCase() === home)
+      || KIND_ORDER[a.p.kind] - KIND_ORDER[b.p.kind] || a.i - b.i)
+    .map(({ p }) => p);
+}
+
+function placeItem(p: Place & { km?: number }): string {
+  const nssa = p.kind === "nssa_office";
+  const mine = !placesState.here && p.town.toLowerCase() === placesState.homeTown.toLowerCase();
+  const km = p.km == null ? "" : ` · ${esc(t("kmAway", { km: p.km < 10 ? p.km.toFixed(1) : Math.round(p.km) }))}`;
+  return `<li class="place${p.demo ? " place-demo" : ""}">
+    <span class="place-icon${nssa ? "" : " place-icon-bank"}" aria-hidden="true">${icon(nssa ? "building-2" : "landmark", { size: 22 })}</span>
+    <div class="place-body">
+      <div class="place-name">${esc(p.name)}</div>
+      <div class="place-tags">
+        <span class="tag">${esc(t(nssa ? "kNssa" : "kPartner"))}</span>
+        ${mine ? `<span class="tag tag-home">${esc(t("yourArea"))}</span>` : ""}
+      </div>
+      <div class="muted">${esc(p.town)}${p.province === p.town ? "" : ` · ${esc(p.province)}`}${km}</div>
+      ${p.demo ? "" : `<div class="${p.address ? "" : "muted place-noaddr"}">${esc(p.address ?? t("noAddress"))}</div>`}
+    </div>
+    ${p.demo ? "" : `<a class="btn btn-sm place-go" href="${esc(mapsUrl(p))}" target="_blank" rel="noopener noreferrer">${icon("navigation", { size: 16 })}<span>${esc(t("directions"))}</span></a>`}
+  </li>`;
+}
+
+function renderPlaceList(): void {
+  const list = $opt("#plist");
+  if (!list) return; // view changed
+  const st = placesState;
+  const items = sortedPlaces();
+  list.innerHTML = items.length
+    ? items.map(placeItem).join("")
+    : `<li class="place-empty muted">${esc(t("noPlaces", { q: st.query }))}</li>`;
+  $("#pstatus").textContent = st.locating ? t("locating") : st.locError ? t("locFailed") : st.here ? t("sortedNear") : "";
+  $<HTMLButtonElement>("#near").disabled = st.locating;
+  $all<HTMLButtonElement>("[data-kind]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.kind === st.filter)));
+}
+
+function viewPlaces(town = ""): void {
+  if (town) { placesState.query = town; placesState.here = null; }
+  const st = placesState;
+  const filters: [PlaceFilter, StringKey][] = [["all", "fAll"], ["nssa_office", "fNssa"], ["partner_branch", "fPartner"]];
+  const other: [string, StringKey, StringKey][] = [
+    ["calendar-days", "payDayTitle", "payDayText"],
+    ["house", "homeVisitTitle", "homeVisitText"],
+    ["plane", "abroadTitle", "abroadText"],
+  ];
+  setView(`
+  <section class="panel places">
+    <h1>${esc(t("placesTitle"))}</h1>
+    <p class="muted">${esc(t("placesLead"))}</p>
+    <div class="places-tools">
+      <div>
+        <button type="button" id="near" class="btn btn-primary">${icon("locate-fixed", { size: 18 })} ${esc(t("nearMe"))}</button>
+        <p class="hint">${icon("lock", { size: 13 })} ${esc(t("nearMeNote"))}</p>
+      </div>
+      <label class="field">
+        <span>${esc(t("searchTown"))}</span>
+        <input id="pq" type="search" value="${esc(st.query)}" placeholder="Gweru, Masvingo…" autocomplete="off" />
+      </label>
+      <div class="seg" role="group" aria-label="${esc(t("placesTitle"))}">
+        ${filters.map(([k, label]) => `<button type="button" data-kind="${k}" aria-pressed="${st.filter === k}">${esc(t(label))}</button>`).join("")}
+      </div>
+    </div>
+    <p id="pstatus" class="pstatus" role="status"></p>
+    <ul id="plist" class="place-list" aria-live="polite"></ul>
+    <p class="place-call">${icon("phone", { size: 18 })}<span>${esc(t("callFirst", { phone: NSSA_PHONE }))}</span></p>
+  </section>
+  <section class="panel">
+    <h2>${esc(t("otherWays"))}</h2>
+    <ul class="other-ways">
+      ${other.map(([ic, title, text]) => `<li><span class="place-icon" aria-hidden="true">${icon(ic, { size: 20 })}</span><div><strong>${esc(t(title))}</strong><p class="muted">${esc(t(text))}</p></div></li>`).join("")}
+    </ul>
+  </section>
+  <p class="muted fine">${esc(t("placesSource", { date: fmtDate("2026-12-05") }))}</p>`, () => viewPlaces());
+
+  renderPlaceList();
+  $<HTMLInputElement>("#pq").addEventListener("input", (e) => {
+    st.query = (e.target as HTMLInputElement).value;
+    renderPlaceList();
+  });
+  $all<HTMLButtonElement>("[data-kind]").forEach((b) => b.addEventListener("click", () => {
+    st.filter = (b.dataset.kind as PlaceFilter) || "all";
+    renderPlaceList();
+  }));
+  $("#near").addEventListener("click", () => {
+    if (!navigator.geolocation) { st.locError = true; renderPlaceList(); return; }
+    st.locating = true; st.locError = false; renderPlaceList();
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        st.locating = false;
+        st.here = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        st.query = "";
+        const q = $opt<HTMLInputElement>("#pq");
+        if (q) q.value = "";
+        renderPlaceList();
+      },
+      () => { st.locating = false; st.locError = true; renderPlaceList(); },
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 },
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +887,8 @@ function viewAgentHome(query = ""): void {
         </div>
       </li>`).join("")}</ul>` : `<p class="muted">Nothing waiting for review.</p>`}
   </section>
+
+  ${ussdRequestsPanel()}
 
   <section class="panel">
     <h2 class="h3">Recent verifications</h2>
@@ -1041,6 +1221,182 @@ function viewVerifyPublic(p: Pensioner, rec: VerificationRecord): void {
 }
 
 // ---------------------------------------------------------------------------
+// USSD simulator: a basic phone dialling *384*55#. The menu runs on the server
+// (server/ussd.ts) exactly as it would behind a real USSD gateway.
+// ---------------------------------------------------------------------------
+const USSD_CODE = "*384*55#";
+const UNREGISTERED_PHONE = "+263 77 000 0000";
+const REPORT_LABEL: Record<ReportCategory, string> = {
+  someone_else_collecting: "Someone else collecting", asked_for_pin: "Asked for PIN", fake_agent: "Suspicious agent",
+  lost_id: "Lost ID", payment_problem: "Payment problem", other: "Other",
+};
+
+function ussdRequestsPanel(): string {
+  const bookings = store.ussdBookings().slice(0, 6);
+  const reports = store.ussdReports().slice(0, 6);
+  return `<section class="panel">
+    <h2 class="h3">From basic phones (USSD ${USSD_CODE}) <span class="count">${bookings.length + reports.length}</span></h2>
+    <p class="muted small">Visit bookings and problem reports. CAIMEx sorts each report; code sets the urgency. Nothing here pauses a pension.</p>
+    ${reports.length ? `<ul class="queue">${reports.map((r) => `
+      <li class="queue-item">
+        <div class="queue-main">
+          <strong>${esc(r.pensionerName)}</strong>
+          <span class="pill ${r.urgency === "urgent" ? "pill-risk-high" : "pill-risk-low"}">${r.urgency === "urgent" ? "Urgent" : "Normal"}</span>
+          <span class="pill pill-cat">${esc(REPORT_LABEL[r.category] ?? r.category)}</span>
+          <div class="muted small">${esc(r.ref)} · ${fmtTime(r.at)} · ${esc(maskPhone(r.phone))}</div>
+          <p class="small">${esc(r.summary)}</p>
+          <p class="small muted">Typed: “${esc(r.text)}”</p>
+          ${aiTag(r.ai)}
+        </div>
+        <div class="queue-actions"><a class="btn btn-sm" href="tel:${esc(r.phone.replace(/\s/g, ""))}">Call back</a></div>
+      </li>`).join("")}</ul>` : ""}
+    ${bookings.length ? `<table class="log"><thead><tr><th>Ref</th><th>Pensioner</th><th>Request</th><th>When</th></tr></thead><tbody>
+      ${bookings.map((b) => `<tr><td class="mono">${esc(b.ref)}</td><td>${esc(b.pensionerName)}</td>
+        <td>${b.kind === "home_visit" ? `Home visit, ${esc(b.district)}` : `Will visit ${esc(b.place ?? "an office")}`}</td><td>${fmtTime(b.at)}</td></tr>`).join("")}
+    </tbody></table>` : ""}
+    ${!reports.length && !bookings.length ? `<p class="muted">No USSD requests yet. <a href="#/ussd">Open the phone simulator</a>.</p>` : ""}
+  </section>`;
+}
+
+function viewUssd(): void {
+  setHelpContext(null);
+  const phones = [...PENSIONERS.map((p) => ({ phone: p.phone, label: `${p.name} · ${p.phone}` })), { phone: UNREGISTERED_PHONE, label: `Unregistered (a relative's phone) · ${UNREGISTERED_PHONE}` }];
+  const st = {
+    phone: PENSIONERS[0].phone,
+    phase: "idle" as "idle" | "session" | "busy" | "ended",
+    sessionId: "",
+    keys: [] as string[],
+  };
+  setView(`
+  <section class="panel ussd-intro">
+    <h1>Basic phone (USSD)</h1>
+    <p class="muted">Many pensioners have a phone with no camera and no internet. They dial <strong class="mono">${USSD_CODE}</strong> to check their status, book an agent visit, check an agent is real, ask a question or report a problem. A proof of life still needs a face check, so USSD guides them to one; it never completes one.</p>
+  </section>
+  <div class="ussd-layout">
+    <div class="phone" aria-label="Basic phone simulator">
+      <div class="phone-top"><span>Econet</span><span aria-hidden="true">▂▄▆█</span></div>
+      <div class="phone-screen" id="ussd-screen" aria-live="polite"></div>
+      <form id="ussd-form" class="phone-entry" autocomplete="off">
+        <label class="sr-only" for="ussd-input">Type on the phone</label>
+        <input id="ussd-input" maxlength="160" spellcheck="false" />
+      </form>
+      <div class="phone-keys">
+        <button type="button" class="pk pk-red" data-act="cancel" aria-label="Cancel">${icon("phone-off", { size: 18 })}</button>
+        <button type="button" class="pk" data-act="del" aria-label="Delete">${icon("delete", { size: 18 })}</button>
+        <button type="button" class="pk pk-green" data-act="send" aria-label="Send">${icon("phone", { size: 18 })}</button>
+        ${["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"].map((k) => `<button type="button" class="pk" data-key="${k}">${k}</button>`).join("")}
+      </div>
+    </div>
+    <div class="ussd-side">
+      <section class="panel">
+        <label class="field"><span>Calling from</span>
+          <select id="ussd-phone">${phones.map((x) => `<option value="${esc(x.phone)}">${esc(x.label)}</option>`).join("")}</select>
+        </label>
+        <div class="row"><button class="btn btn-primary" id="ussd-dial">Dial ${USSD_CODE}</button></div>
+        <p class="muted small">Use the keypad or your keyboard. For a question or report, type words in the box and press the green key.</p>
+      </section>
+      <section class="panel">
+        <h2 class="h3">SMS inbox</h2>
+        <div id="ussd-inbox"></div>
+      </section>
+      <details class="panel demo-hint">
+        <summary>How it works</summary>
+        <ul class="small">
+          <li>The phone sends every key pressed so far (for example <code>1*2*1</code>) to <code>POST /api/ussd</code>, the same format a USSD gateway uses. Replies start with <code>CON</code> (wait for input) or <code>END</code>.</li>
+          <li>Menus are fixed text in English, Shona and Ndebele, at most 160 characters per screen. The AI never writes menu text.</li>
+          <li>CAIMEx writes the answer to a typed question (sent by SMS, checked by code) and sorts problem reports. Code decides urgency.</li>
+          <li>Agents can see bookings and reports on the agent dashboard.</li>
+        </ul>
+      </details>
+    </div>
+  </div>`);
+
+  const screen = $("#ussd-screen");
+  const input = $<HTMLInputElement>("#ussd-input");
+  const select = $<HTMLSelectElement>("#ussd-phone");
+  select.value = st.phone;
+
+  const show = (text: string, hint = "") => {
+    screen.innerHTML = `<pre>${esc(text)}</pre>${hint ? `<p class="phone-hint">${esc(hint)}</p>` : ""}`;
+  };
+  const idle = (msg = "") => {
+    st.phase = "idle"; st.keys = []; input.value = "";
+    show(msg || "Ready", `Dial ${USSD_CODE} and press the green key`);
+  };
+  const renderInbox = () => {
+    const el = $opt("#ussd-inbox");
+    if (!el) return;
+    const msgs = store.ussdSmsFor(st.phone);
+    el.innerHTML = msgs.length ? `<ul class="sms-list">${msgs.map((m) => `<li><p>${esc(m.text)}</p><div class="muted small">${fmtTime(m.at)} ${aiTag(m.ai)}</div></li>`).join("")}</ul>`
+      : `<p class="muted">No messages for this phone yet.</p>`;
+  };
+  const keep = (r: UssdResponse) => {
+    r.sms.forEach((m) => store.addUssdSms(m));
+    if (r.booking) store.addUssdBooking(r.booking);
+    if (r.report) store.addUssdReport(r.report);
+    if (r.sms.length) renderInbox();
+  };
+
+  const request = async () => {
+    const req = { sessionId: st.sessionId, phoneNumber: st.phone, text: st.keys.join("*"), known: store.lastVerifiedMap() };
+    st.phase = "busy";
+    show("USSD code running…");
+    const r = await ai.ussd({ ...req, wait: false });
+    if (!$opt("#ussd-screen")) return; // left the view
+    if (isOffline(r)) { idle(`Connection problem.\n${r.error}`); return; }
+    keep(r);
+    const ended = r.reply.startsWith("END ");
+    st.phase = ended ? "ended" : "session";
+    show(r.reply.replace(/^(CON|END) /, ""), ended ? "Press any key to close" : "");
+    input.value = "";
+    if (r.pending) {
+      // The real network would deliver this SMS a little later; fetch it now.
+      const inbox = $opt("#ussd-inbox");
+      inbox?.insertAdjacentHTML("afterbegin", `<p class="muted small" id="sms-wait"><span class="spinner"></span> SMS on its way (CAIMEx)…</p>`);
+      const full = await ai.ussd({ ...req, wait: true });
+      $opt("#sms-wait")?.remove();
+      if (!isOffline(full)) keep(full);
+    }
+  };
+
+  const send = () => {
+    const v = input.value.trim();
+    if (st.phase === "busy") return;
+    if (st.phase === "ended") { idle(); return; }
+    if (st.phase === "idle") {
+      if (v.replace(/\s/g, "") !== USSD_CODE) { show(v ? "Unknown USSD code." : "Ready", `Try ${USSD_CODE}`); return; }
+      st.sessionId = `sim-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      st.keys = [];
+      void request();
+      return;
+    }
+    if (!v) return;
+    st.keys.push(v.replace(/\*/g, " ")); // "*" separates inputs, so it can't appear in typed text
+    void request();
+  };
+
+  $all<HTMLButtonElement>("[data-key]", app).forEach((b) => b.addEventListener("click", () => {
+    if (st.phase === "ended") { idle(); return; }
+    if (st.phase === "busy") return;
+    input.value += b.dataset.key ?? "";
+    if (st.phase === "idle") show(input.value);
+  }));
+  $all<HTMLButtonElement>("[data-act]", app).forEach((b) => b.addEventListener("click", () => {
+    const act = b.dataset.act;
+    if (act === "send") send();
+    else if (act === "cancel") idle("Session ended");
+    else if (act === "del") { input.value = input.value.slice(0, -1); if (st.phase === "idle") show(input.value || "Ready"); }
+  }));
+  input.addEventListener("input", () => { if (st.phase === "idle") show(input.value || "Ready"); });
+  $("#ussd-form").addEventListener("submit", (e) => { e.preventDefault(); send(); });
+  $("#ussd-dial").addEventListener("click", () => { idle(); input.value = USSD_CODE; send(); });
+  select.addEventListener("change", () => { st.phone = select.value; idle(); renderInbox(); });
+
+  idle();
+  renderInbox();
+}
+
+// ---------------------------------------------------------------------------
 // Health badge, router, boot
 // ---------------------------------------------------------------------------
 async function refreshHealth(): Promise<void> {
@@ -1053,28 +1409,130 @@ async function refreshHealth(): Promise<void> {
 
 function route(): void {
   const h = location.hash.replace(/^#/, "") || "/";
-  $all(".modes a").forEach((el) => el.classList.toggle("active", h.startsWith(`/${el.dataset.mode}`)));
+  $all("[data-mode]").forEach((el) => {
+    const on = el.dataset.mode === "home" ? h === "/" : h.startsWith(`/${el.dataset.mode}`);
+    el.classList.toggle("active", on);
+    if (on) el.setAttribute("aria-current", "page"); else el.removeAttribute("aria-current");
+  });
+  setMenu(false);
   // Help assistant is for pensioners: show on home + self-service.
-  $("#help-fab").hidden = h.startsWith("/agent");
+  $("#help-fab").hidden = h.startsWith("/agent") || h.startsWith("/ussd");
   if (h.startsWith("/agent")) { help.open = false; renderHelp(); }
-  if (h.startsWith("/self")) return viewSelf();
+  if (h.startsWith("/self")) {
+    viewSelf();
+    const id = new URLSearchParams(h.split("?")[1] ?? "").get("id");
+    if (id) { $<HTMLInputElement>("#pid").value = id; $<HTMLFormElement>("#idform").requestSubmit(); }
+    return;
+  }
   if (h.startsWith("/agent")) return session.agent ? viewAgentHome() : viewAgentLogin();
   if (h.startsWith("/verify/")) return viewVerify(decodeURIComponent(h.slice(8)));
+  if (h.startsWith("/ussd")) return viewUssd();
+  if (h.startsWith("/places")) return viewPlaces(new URLSearchParams(h.split("?")[1] ?? "").get("town") ?? "");
   return viewHome();
 }
 
 window.addEventListener("hashchange", route);
+
+// ---------------------------------------------------------------------------
+// Header: mobile menu sheet, display-settings popover, scroll shadow, hero parallax
+// ---------------------------------------------------------------------------
+const menu = $("#menu");
+const menuBtn = $("#menu-btn");
+function setMenu(open: boolean): void {
+  if (menu.classList.contains("open") === open) return;
+  menuBtn.setAttribute("aria-expanded", String(open));
+  document.body.classList.toggle("menu-open", open);
+  if (open) {
+    menu.hidden = false;
+    requestAnimationFrame(() => menu.classList.add("open"));
+    $<HTMLInputElement>("#menu-q").focus({ preventScroll: true });
+  } else if (!menu.hidden) {
+    menu.classList.remove("open");
+    setTimeout(() => { if (!menu.classList.contains("open")) menu.hidden = true; }, reducedMotion.matches ? 0 : 320);
+  }
+}
+menuBtn.addEventListener("click", () => setMenu(!menu.classList.contains("open")));
+$("#menu-close").addEventListener("click", () => { setMenu(false); menuBtn.focus(); });
+$all("a", menu).forEach((a) => a.addEventListener("click", () => setMenu(false)));
+$("#menu-search").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = $<HTMLInputElement>("#menu-q").value.trim();
+  setMenu(false);
+  location.hash = q ? `#/self?id=${encodeURIComponent(q)}` : "#/self";
+});
+$all<HTMLButtonElement>(".menu-langs [data-lang]").forEach((b) => b.addEventListener("click", () => {
+  const sel = $<HTMLSelectElement>("#lang");
+  sel.value = b.dataset.lang ?? "en";
+  sel.dispatchEvent(new Event("change"));
+}));
+
+const a11yBtn = $("#a11y-btn");
+const a11yPop = $("#a11y-pop");
+const setA11y = (open: boolean) => { a11yPop.hidden = !open; a11yBtn.setAttribute("aria-expanded", String(open)); };
+a11yBtn.addEventListener("click", (e) => { e.stopPropagation(); setA11y(a11yPop.hidden !== false); });
+document.addEventListener("click", (e) => { if (!a11yPop.hidden && !(e.target as Element).closest(".a11y")) setA11y(false); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!a11yPop.hidden) { setA11y(false); a11yBtn.focus(); }
+  if (!menu.hidden) { setMenu(false); menuBtn.focus(); }
+});
+
+const topbar = $(".topbar");
+let ticking = false;
+window.addEventListener("scroll", () => {
+  if (ticking) return;
+  ticking = true;
+  requestAnimationFrame(() => {
+    ticking = false;
+    topbar.classList.toggle("scrolled", window.scrollY > 8);
+    const img = $opt<HTMLImageElement>(".hero-img img");
+    if (img && !reducedMotion.matches) img.style.transform = `translateY(${Math.min(window.scrollY, 600) * 0.06}px) scale(1.06)`;
+  });
+}, { passive: true });
 
 /** Text that lives in index.html rather than in a view. */
 function applyStaticText(): void {
   document.documentElement.lang = lang;
   $("#lang-label").textContent = t("language");
   $(".help-fab-label").textContent = t("helpLabel");
+  $('.modes a[data-mode="places"]').textContent = t("navPlaces");
+  $all(".get-started-label").forEach((el) => { el.textContent = t("getStarted"); });
+  $all<HTMLButtonElement>(".menu-langs [data-lang]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.lang === lang)));
   $(".help-head strong").textContent = t("helperTitle");
   $<HTMLInputElement>("#help-input").placeholder = t("helpPlaceholder");
   $("#help-form button").textContent = t("send");
   $(".help-note").textContent = t("helpNote");
+  $(".helpline-label").textContent = t("helplineLabel");
+  $(".helpline").setAttribute("aria-label", `${t("helplineLabel")} 0800 000 000`);
+  $(".display-ctrls").setAttribute("aria-label", t("displayGroup"));
+  // Accessible names start with the visible text (WCAG 2.5.3 label in name)
+  $("#text-smaller").setAttribute("aria-label", `A− ${t("textSmaller")}`);
+  $("#text-larger").setAttribute("aria-label", `A+ ${t("textLarger")}`);
+  $(".contrast-label").textContent = t("contrast");
 }
+
+/* Display settings: 3 text sizes + high contrast, remembered on this device.
+   index.html applies the saved values before first paint; this wires the buttons. */
+const root = document.documentElement;
+const MAX_TEXT_SIZE = 2;
+let textSize = Number(root.dataset.textSize ?? 0) || 0;
+function applyDisplay(): void {
+  if (textSize) root.dataset.textSize = String(textSize); else delete root.dataset.textSize;
+  $<HTMLButtonElement>("#text-smaller").disabled = textSize <= 0;
+  $<HTMLButtonElement>("#text-larger").disabled = textSize >= MAX_TEXT_SIZE;
+  $("#contrast").setAttribute("aria-pressed", String(root.dataset.contrast === "high"));
+  try {
+    localStorage.setItem("lifecheck.textSize", String(textSize));
+    localStorage.setItem("lifecheck.contrast", root.dataset.contrast === "high" ? "high" : "normal");
+  } catch { /* storage blocked */ }
+}
+$("#text-smaller").addEventListener("click", () => { textSize = Math.max(0, textSize - 1); applyDisplay(); });
+$("#text-larger").addEventListener("click", () => { textSize = Math.min(MAX_TEXT_SIZE, textSize + 1); applyDisplay(); });
+$("#contrast").addEventListener("click", () => {
+  if (root.dataset.contrast === "high") delete root.dataset.contrast; else root.dataset.contrast = "high";
+  applyDisplay();
+});
+applyDisplay();
 
 const langSel = $<HTMLSelectElement>("#lang");
 langSel.value = lang;

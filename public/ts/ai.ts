@@ -2,7 +2,7 @@
 // Never talks to CAIMEx directly — the API key lives on the server.
 import type {
   AiLogResponse, AssistContext, AssistResponse, ChatMessage, HealthResponse, IdCheckResponse, Lang, Offline,
-  PensionRecord, RiskContext, RiskResponse, SmsKind, SmsRequest, SmsResponse,
+  PensionRecord, RiskContext, RiskResponse, SmsKind, SmsRequest, SmsResponse, UssdRequest, UssdResponse,
 } from "../../shared/types.ts";
 import type { Pensioner } from "./types.ts";
 
@@ -36,6 +36,8 @@ export const assist = safe((messages: ChatMessage[], lang: Lang, context: Assist
   call<AssistResponse>("POST", "/api/assist", { messages, lang, context }));
 export const sms = safe((facts: SmsRequest["facts"], lang: Lang, kind: SmsKind = "confirmed") =>
   call<SmsResponse>("POST", "/api/sms", { facts, lang, kind } satisfies SmsRequest));
+
+export const ussd = safe((req: UssdRequest) => call<UssdResponse>("POST", "/api/ussd", req, 45000));
 
 /** Resize an image file/canvas to a JPEG data URL (keeps uploads small on 3G). */
 export async function toJpeg(src: HTMLCanvasElement | Blob | string, maxW = 1280, quality = 0.85): Promise<string> {

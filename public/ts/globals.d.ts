@@ -24,6 +24,20 @@ export interface FaceApi {
   };
 }
 
+// MediaPipe Tasks Vision (ESM, imported dynamically in liveness.ts).
+export interface MpLandmark { x: number; y: number; z: number }
+export interface MpFaceResult {
+  faceLandmarks: MpLandmark[][];
+  faceBlendshapes?: { categories: { categoryName: string; score: number }[] }[];
+}
+export interface MpFaceLandmarker {
+  detectForVideo(video: HTMLVideoElement, timestampMs: number): MpFaceResult;
+}
+export interface MpVision {
+  FilesetResolver: { forVisionTasks(wasmBase: string): Promise<unknown> };
+  FaceLandmarker: { createFromOptions(fileset: unknown, options: object): Promise<MpFaceLandmarker> };
+}
+
 export interface Lucide {
   icons: Record<string, unknown>;
   createElement(node: unknown): SVGElement;

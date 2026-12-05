@@ -1,17 +1,21 @@
-// Liveness engine: camera + face-api.js (TinyFaceDetector, 68-point landmarks,
-// expressions, 128-d face descriptor). Runs fully in the browser — no frames
-// leave the device. Falls back to a simulated run if the models can't load
-// (e.g. offline venue Wi-Fi), so the demo never dead-ends.
+// Liveness engine. Runs fully in the browser — no frames leave the device.
+//  - MediaPipe Face Landmarker (478-point mesh + blendshapes) runs the
+//    challenges: blink, head turns, smile, centre.
+//  - face-api.js provides the 128-d identity descriptor, and runs the
+//    challenges itself (68-point landmarks) if MediaPipe can't load.
+// Falls back to a simulated run if neither loads (e.g. offline venue Wi-Fi),
+// so the demo never dead-ends. Blink/turn signal processing is in facesignals.ts.
 
 import type { Lang } from "../../shared/types.ts";
-import type { FaceWithExpressions } from "./globals.d.ts";
+import type { FaceApi, FaceWithExpressions, MpFaceLandmarker, MpVision } from "./globals.d.ts";
+import { BlinkDetector, Hold, eyeAspectRatio, yawRatio, type Pt } from "./facesignals.ts";
 import type { Challenge, LivenessMetrics, LivenessResult } from "./types.ts";
 
 const MODEL_URL = "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/model/";
 
 // Prompts in English, Shona and Ndebele. NOTE: have a native speaker check the
 // Shona/Ndebele strings before a public demo.
-export type PromptKey = Challenge | "hold" | "noface" | "multi" | "closer" | "loading" | "done";
+export type PromptKey = Challenge | "open" | "hold" | "noface" | "multi" | "closer" | "loading" | "done";
 /** What a prompt is showing: a challenge, or a status (warning, hold still, done). */
 export type PromptKind = Challenge | "warn" | "hold" | "done";
 
@@ -19,6 +23,7 @@ export const PROMPTS: Record<Lang, Record<PromptKey, string>> = {
   en: {
     center: "Look straight at the camera",
     blink: "Close your eyes, then open them",
+    open: "Now open your eyes",
     left: "Slowly turn your head to your LEFT",
     right: "Slowly turn your head to your RIGHT",
     smile: "Give us a smile",
@@ -32,6 +37,7 @@ export const PROMPTS: Record<Lang, Record<PromptKey, string>> = {
   sn: {
     center: "Tarisa kukamera wakananga",
     blink: "Vhara maziso, wosvinura",
+    open: "Zvino svinura maziso",
     left: "Cheukira kuruboshwe zvishoma nezvishoma",
     right: "Cheukira kurudyi zvishoma nezvishoma",
     smile: "Nyemwerera",
@@ -45,6 +51,7 @@ export const PROMPTS: Record<Lang, Record<PromptKey, string>> = {
   nd: {
     center: "Khangela ekhamera ngqo",
     blink: "Vala amehlo, uphinde uwavule",
+    open: "Manje vula amehlo",
     left: "Phendulela ikhanda ngakwesokhohlo kancane",
     right: "Phendulela ikhanda ngakwesokunene kancane",
     smile: "Moyizela",
@@ -60,25 +67,78 @@ export const PROMPTS: Record<Lang, Record<PromptKey, string>> = {
 // Lucide icon names (rendered via icons.ts).
 export const CHALLENGE_ICONS: Record<Challenge, string> = { blink: "eye", left: "arrow-left", right: "arrow-right", smile: "smile", center: "scan-face" };
 
+// MediaPipe Face Landmarker: 478-point mesh + 52 blendshapes (incl. eyeBlink,
+// mouthSmile) at video frame rate. Much more accurate for eyelids than
+// face-api's 68-point model, which barely moves the eye points on closure.
+const MP_VERSION = "0.10.14";
+const MP_BUNDLE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/vision_bundle.mjs`;
+const MP_WASM = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/wasm`;
+const MP_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+let landmarker: MpFaceLandmarker | null = null;
+let faceApiReady = false;
 let modelsReady: Promise<boolean> | null = null;
 
+const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T> =>
+  Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`timed out after ${ms} ms`)), ms))]);
+
+async function createLandmarker(): Promise<MpFaceLandmarker> {
+  const url: string = MP_BUNDLE; // a plain string, so tsc leaves the remote import untyped
+  const mp = (await import(url)) as MpVision;
+  const fileset = await mp.FilesetResolver.forVisionTasks(MP_WASM);
+  const create = (delegate: "GPU" | "CPU") => mp.FaceLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MP_MODEL, delegate },
+    runningMode: "VIDEO",
+    numFaces: 2, // so we can still reject a second person in frame
+    outputFaceBlendshapes: true,
+    minFaceDetectionConfidence: 0.5,
+    minFacePresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5,
+  });
+  // GPU is much faster on phones; fall back to CPU only if it errors.
+  try { return await create("GPU"); }
+  catch (e) { console.warn("MediaPipe GPU delegate unavailable, using CPU", e); return await create("CPU"); }
+}
+
+async function loadMediaPipe(): Promise<MpFaceLandmarker | null> {
+  try {
+    // One overall limit (≈13 MB of WASM + model on a cold cache) so a stalled
+    // download falls back to face-api instead of hanging the start button.
+    return await withTimeout(createLandmarker(), 60000);
+  } catch (e) {
+    console.warn("MediaPipe Face Landmarker failed to load, falling back to face-api.js", e);
+    return null;
+  }
+}
+
+async function loadFaceApi(): Promise<boolean> {
+  const f = window.faceapi;
+  if (!f) return false;
+  try {
+    await Promise.all([
+      f.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+      f.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      f.nets.faceExpressionNet.loadFromUri(MODEL_URL),
+      f.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
+    ]);
+    return true;
+  } catch (e) {
+    console.warn("face-api models failed to load", e);
+    return false;
+  }
+}
+
+/**
+ * Loads the face engines. MediaPipe runs the liveness challenges; face-api.js
+ * provides the identity descriptor (and runs the challenges itself if
+ * MediaPipe can't load). Resolves false only if neither works → simulated mode.
+ */
 export function loadModels(): Promise<boolean> {
-  if (modelsReady) return modelsReady;
-  modelsReady = (async () => {
-    const f = window.faceapi;
-    if (!f) return false;
-    try {
-      await Promise.all([
-        f.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
-        f.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
-        f.nets.faceExpressionNet.loadFromUri(MODEL_URL),
-        f.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
-      ]);
-      return true;
-    } catch (e) {
-      console.warn("face-api models failed to load, using simulated liveness", e);
-      return false;
-    }
+  modelsReady ??= (async () => {
+    const [mp, fa] = await Promise.all([loadMediaPipe(), loadFaceApi()]);
+    landmarker = mp;
+    faceApiReady = fa;
+    return !!mp || fa;
   })();
   return modelsReady;
 }
@@ -113,22 +173,6 @@ export function snapshot(video: HTMLVideoElement, width = 320): string {
   return c.toDataURL("image/jpeg", 0.75);
 }
 
-// ---- geometry helpers -------------------------------------------------------
-type Pt = { x: number; y: number };
-const dist = (a: Pt, b: Pt) => Math.hypot(a.x - b.x, a.y - b.y);
-function eyeAR(pts: Pt[]): number {
-  return (dist(pts[1], pts[5]) + dist(pts[2], pts[4])) / (2 * dist(pts[0], pts[3]));
-}
-function features(det: FaceWithExpressions) {
-  const p = det.landmarks.positions;
-  const ear = (eyeAR(p.slice(36, 42)) + eyeAR(p.slice(42, 48))) / 2;
-  // Yaw proxy in raw (unmirrored) image coords: 0.5 = facing camera.
-  // Subject turning to THEIR left moves the nose toward image-right (> 0.5).
-  const yaw = (p[30].x - p[0].x) / (p[16].x - p[0].x);
-  const happy = det.expressions?.happy ?? 0;
-  return { ear, yaw, happy, box: det.detection.box, score: det.detection.score };
-}
-
 export function euclidean(a: ArrayLike<number>, b: ArrayLike<number>): number {
   let s = 0;
   for (let i = 0; i < a.length; i++) s += (a[i] - b[i]) ** 2;
@@ -145,6 +189,68 @@ function pickChallenges(): Challenge[] {
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const nextFrame = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+// ---- per-frame face measurements -------------------------------------------
+
+/** What one video frame tells us, whichever engine produced it. */
+interface Frame {
+  faces: number;
+  /** Pixel landmarks for the overlay; `eyes` are drawn highlighted. */
+  points: Pt[];
+  eyes: Pt[];
+  widthFrac: number;   // face width / video width
+  yaw: number;         // 0.5 = facing camera (see yawRatio)
+  ear: number;         // mean eye aspect ratio
+  eyeBlink: number | null; // MediaPipe eyeBlink blendshape, 0 open … 1 closed
+  smile: number;       // 0…1
+  smileThreshold: number;
+}
+
+// MediaPipe mesh indices, ordered for eyeAspectRatio().
+const MP_EYE_R = [33, 160, 158, 133, 153, 144];
+const MP_EYE_L = [362, 385, 387, 263, 373, 380];
+const MP_NOSE_TIP = 1, MP_CHEEK_A = 234, MP_CHEEK_B = 454;
+
+function mpFrame(lm: MpFaceLandmarker, video: HTMLVideoElement, ts: number): Frame | null {
+  const r = lm.detectForVideo(video, ts);
+  const n = r.faceLandmarks.length;
+  if (n !== 1) return { faces: n, points: [], eyes: [], widthFrac: 0, yaw: 0.5, ear: 0, eyeBlink: null, smile: 0, smileThreshold: 1 };
+  const W = video.videoWidth, H = video.videoHeight;
+  const pts = r.faceLandmarks[0].map((p) => ({ x: p.x * W, y: p.y * H }));
+  const eyeR = MP_EYE_R.map((i) => pts[i]), eyeL = MP_EYE_L.map((i) => pts[i]);
+  const bs: Record<string, number> = {};
+  for (const c of r.faceBlendshapes?.[0]?.categories ?? []) bs[c.categoryName] = c.score;
+  const [a, b] = [pts[MP_CHEEK_A], pts[MP_CHEEK_B]].sort((p, q) => p.x - q.x);
+  let minX = Infinity, maxX = -Infinity;
+  for (const p of pts) { if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x; }
+  const hasBlink = "eyeBlinkLeft" in bs && "eyeBlinkRight" in bs;
+  return {
+    faces: 1, points: pts, eyes: [...eyeR, ...eyeL],
+    widthFrac: (maxX - minX) / W,
+    yaw: yawRatio(pts[MP_NOSE_TIP], a, b),
+    ear: (eyeAspectRatio(eyeR) + eyeAspectRatio(eyeL)) / 2,
+    eyeBlink: hasBlink ? (bs.eyeBlinkLeft + bs.eyeBlinkRight) / 2 : null,
+    smile: ((bs.mouthSmileLeft ?? 0) + (bs.mouthSmileRight ?? 0)) / 2,
+    smileThreshold: 0.5,
+  };
+}
+
+async function faceApiFrame(f: FaceApi, video: HTMLVideoElement, optsDet: object): Promise<Frame> {
+  const dets: FaceWithExpressions[] = await f.detectAllFaces(video, optsDet).withFaceLandmarks().withFaceExpressions();
+  if (dets.length !== 1) return { faces: dets.length, points: [], eyes: [], widthFrac: 0, yaw: 0.5, ear: 0, eyeBlink: null, smile: 0, smileThreshold: 1 };
+  const det = dets[0];
+  const p = det.landmarks.positions;
+  return {
+    faces: 1, points: p, eyes: p.slice(36, 48),
+    widthFrac: det.detection.box.width / video.videoWidth,
+    yaw: yawRatio(p[30], p[0], p[16]),
+    ear: (eyeAspectRatio(p.slice(36, 42)) + eyeAspectRatio(p.slice(42, 48))) / 2,
+    eyeBlink: null,
+    smile: det.expressions?.happy ?? 0,
+    smileThreshold: 0.75,
+  };
+}
 
 export interface LivenessOptions {
   video: HTMLVideoElement;
@@ -165,7 +271,7 @@ export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult
   const aborted = () => opts.signal?.aborted;
 
   // -------- Simulated path (no models) --------
-  if (opts.simulate) {
+  if (opts.simulate || (!landmarker && !faceApiReady)) {
     for (let i = 0; i < challenges.length; i++) {
       onStep(i, challenges);
       onPrompt(t[challenges[i]], challenges[i]);
@@ -182,31 +288,61 @@ export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult
   }
 
   // -------- Real path --------
-  const f = window.faceapi!; // loadModels() succeeded, so the library is present
-  const optsDet = new f.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
+  const f = faceApiReady ? window.faceapi! : null;
+  const optsDet = f ? new f.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 }) : null;
+  const lm = landmarker;
   const ctx = canvas?.getContext("2d");
-  let firstDescriptor: Float32Array | null = null;
-  let openEar: number | null = null; // running baseline of open-eye EAR
-  const metrics: Required<Pick<LivenessMetrics, "frames" | "blinkMinEar" | "maxYawLeft" | "maxYawRight" | "maxHappy">> & LivenessMetrics = { frames: 0, blinkMinEar: null, maxYawLeft: 0.5, maxYawRight: 0.5, maxHappy: 0 };
-
-  const draw = (det: FaceWithExpressions | null) => {
-    if (!ctx || !canvas) return;
-    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (!det) return;
-    ctx.fillStyle = "rgba(80, 220, 160, 0.85)";
-    for (const pt of det.landmarks.positions) {
-      ctx.beginPath(); ctx.arc(pt.x, pt.y, 1.8, 0, Math.PI * 2); ctx.fill();
-    }
+  const metrics: LivenessMetrics & { frames: number; maxYawLeft: number; maxYawRight: number; maxHappy: number } = {
+    engine: lm ? "mediapipe" : "faceapi", frames: 0, blinkDepth: null, blinkMinEar: null, maxYawLeft: 0.5, maxYawRight: 0.5, maxHappy: 0,
   };
+
+  // Identity descriptor at the start (in the background, so it doesn't stall
+  // the challenge loop) to catch a face swap mid-check.
+  const describe = async () => (f && optsDet ? (await f.detectSingleFace(video, optsDet).withFaceLandmarks().withFaceDescriptor())?.descriptor ?? null : null);
+  let firstDescriptor: Float32Array | null = null;
+  let describing: Promise<void> | null = null;
+
+  const draw = (fr: Frame | null, eyesClosed = false) => {
+    if (!ctx || !canvas) return;
+    if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
+    if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!fr || fr.faces !== 1) return;
+    const r = fr.points.length > 100 ? 1.1 : 1.8;
+    ctx.fillStyle = "rgba(80, 220, 160, 0.7)";
+    for (const pt of fr.points) { ctx.beginPath(); ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2); ctx.fill(); }
+    ctx.fillStyle = eyesClosed ? "rgba(255, 190, 60, 0.95)" : "rgba(120, 200, 255, 0.95)";
+    for (const pt of fr.eyes) { ctx.beginPath(); ctx.arc(pt.x, pt.y, 2.2, 0, Math.PI * 2); ctx.fill(); }
+  };
+
+  let lastTs = 0, lastVideoTime = -1;
+  const readFrame = async (): Promise<Frame | null> => {
+    if (lm) {
+      await nextFrame();
+      if (video.currentTime === lastVideoTime) return null; // same frame as last time
+      lastVideoTime = video.currentTime;
+      const ts = Math.max(performance.now(), lastTs + 1); // must strictly increase
+      lastTs = ts;
+      try { return mpFrame(lm, video, ts); } catch (e) { console.warn("Face Landmarker frame failed", e); return null; }
+    }
+    return faceApiFrame(f!, video, optsDet!);
+  };
+
+  // Two independent blink signals when MediaPipe runs: the eyeBlink blendshape
+  // and the mesh EAR; either completing counts. Both adapt to the person's own
+  // open-eye level, learned during every step so it's ready when blink starts.
+  const blinkBs = new BlinkDetector({ absClosed: 0.4 }); // openness = 1 − eyeBlink
+  const blinkEar = new BlinkDetector();
 
   for (let i = 0; i < challenges.length; i++) {
     const ch = challenges[i];
     onStep(i, challenges);
     onPrompt(t[ch], ch);
     const started = performance.now();
-    let phase = 0;       // blink: 0 = waiting for close, 1 = waiting for reopen
-    let holdSince: number | null = null; // for center / smile / turns: must hold briefly
+    const hold = new Hold(ch === "center" ? 700 : ch === "smile" ? 300 : 250);
+    // Keep the learned open-eye baseline, but forget any closure seen in an
+    // earlier step so only a blink made now completes this one.
+    if (ch === "blink") { blinkBs.rearm(); blinkEar.rearm(); }
     let done = false;
 
     while (!done) {
@@ -215,48 +351,44 @@ export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult
         draw(null);
         return { ok: false, reason: `Timed out on “${PROMPTS.en[ch]}”. Please try again in good light.`, challenges };
       }
-      const dets = await f.detectAllFaces(video, optsDet).withFaceLandmarks().withFaceExpressions();
+      const fr = await readFrame();
+      if (!fr) continue;
       metrics.frames++;
-      if (dets.length === 0) { draw(null); onPrompt(t.noface, "warn"); holdSince = null; await sleep(60); continue; }
-      if (dets.length > 1) { draw(null); onPrompt(t.multi, "warn"); holdSince = null; await sleep(60); continue; }
-      const det = dets[0];
-      draw(det);
-      const ft = features(det);
-      if (ft.box.width < video.videoWidth * 0.2) { onPrompt(t.closer, "warn"); holdSince = null; continue; }
-      if (ch !== "center") onPrompt(t[ch], ch);
+      if (fr.faces === 0) { draw(null); onPrompt(t.noface, "warn"); hold.reset(); if (!lm) await sleep(60); continue; }
+      if (fr.faces > 1) { draw(null); onPrompt(t.multi, "warn"); hold.reset(); if (!lm) await sleep(60); continue; }
+      if (fr.widthFrac < 0.2) { draw(fr); onPrompt(t.closer, "warn"); hold.reset(); continue; }
 
-      // Grab an identity descriptor once at the start to detect face swaps mid-check.
-      if (!firstDescriptor) {
-        const d = await f.detectSingleFace(video, optsDet).withFaceLandmarks().withFaceDescriptor();
-        if (d) firstDescriptor = d.descriptor;
+      if (f && !firstDescriptor && !describing) {
+        describing = describe().then((d) => { firstDescriptor = d; }).catch(() => {}).finally(() => { describing = null; });
       }
 
-      if (ft.yaw > 0.4 && ft.yaw < 0.6) openEar = openEar == null ? ft.ear : openEar * 0.9 + ft.ear * 0.1;
-      metrics.maxYawLeft = Math.max(metrics.maxYawLeft, ft.yaw);
-      metrics.maxYawRight = Math.min(metrics.maxYawRight, ft.yaw);
-      metrics.maxHappy = Math.max(metrics.maxHappy, ft.happy);
-
       const now = performance.now();
-      const held = (cond: boolean, ms: number) => {
-        if (!cond) { holdSince = null; return false; }
-        holdSince ??= now;
-        return now - holdSince >= ms;
-      };
+      const frontal = fr.yaw > 0.38 && fr.yaw < 0.62;
+      metrics.maxYawLeft = Math.max(metrics.maxYawLeft, fr.yaw);
+      metrics.maxYawRight = Math.min(metrics.maxYawRight, fr.yaw);
+      metrics.maxHappy = Math.max(metrics.maxHappy, fr.smile);
+      metrics.blinkMinEar = Math.min(metrics.blinkMinEar ?? Infinity, fr.ear);
+
+          const sBs = fr.eyeBlink != null ? blinkBs.feed(1 - fr.eyeBlink, now, frontal) : "warming";
+      const sEar = blinkEar.feed(fr.ear, now, frontal);
+      const eyesClosed = sBs === "closed" || sEar === "closed";
+      draw(fr, ch === "blink" && eyesClosed);
 
       switch (ch) {
         case "blink": {
-          if (openEar == null) break; // no open-eye baseline yet
-          if (phase === 0 && ft.ear < Math.min(0.2, openEar * 0.72)) { phase = 1; metrics.blinkMinEar = ft.ear; }
-          else if (phase === 1 && ft.ear > openEar * 0.85) done = true;
+          if (sBs === "done" || sEar === "done") {
+            done = true;
+            metrics.blinkDepth = +Math.min(blinkBs.minRatio, blinkEar.minRatio).toFixed(3);
+          } else onPrompt(eyesClosed ? t.open : t.blink, "blink"); // spoken, so people with eyes shut know to open them
           break;
         }
-        case "left": done = held(ft.yaw > 0.68, 250); break;
-        case "right": done = held(ft.yaw < 0.32, 250); break;
-        case "smile": done = held(ft.happy > 0.75, 300); break;
+        case "left": onPrompt(t[ch], ch); done = hold.update(fr.yaw > 0.66, now); break;
+        case "right": onPrompt(t[ch], ch); done = hold.update(fr.yaw < 0.34, now); break;
+        case "smile": onPrompt(t[ch], ch); done = hold.update(fr.smile > fr.smileThreshold, now); break;
         case "center": {
-          const ok = ft.yaw > 0.4 && ft.yaw < 0.6 && ft.score > 0.6;
+          const ok = frontal && fr.yaw > 0.4 && fr.yaw < 0.6;
           onPrompt(ok ? t.hold : t.center, ok ? "hold" : "center");
-          done = held(ok, 700);
+          done = hold.update(ok, now);
           break;
         }
       }
@@ -264,18 +396,22 @@ export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult
   }
 
   // Final still: descriptor + snapshot
-  const final = await f.detectSingleFace(video, optsDet).withFaceLandmarks().withFaceDescriptor();
   draw(null);
-  if (!final) return { ok: false, reason: "Lost the face at the final capture. Please try again.", challenges };
   const shot = snapshot(video);
-  if (firstDescriptor) {
-    const swap = euclidean(firstDescriptor, final.descriptor);
-    metrics.continuity = +swap.toFixed(3);
-    if (swap > 0.6) return { ok: false, reason: "A different face appeared during the check.", challenges };
+  let finalDescriptor: Float32Array | null = null;
+  if (f) {
+    if (describing) await describing;
+    finalDescriptor = await describe().catch(() => null);
+    if (!finalDescriptor) return { ok: false, reason: "Lost the face at the final capture. Please try again.", challenges };
+    if (firstDescriptor) {
+      const swap = euclidean(firstDescriptor, finalDescriptor);
+      metrics.continuity = +swap.toFixed(3);
+      if (swap > 0.6) return { ok: false, reason: "A different face appeared during the check.", challenges };
+    }
   }
   onStep(challenges.length, challenges);
   onPrompt(t.done, "done");
-  return { ok: true, simulated: false, challenges, descriptor: Array.from(final.descriptor), snapshot: shot, metrics };
+  return { ok: true, simulated: false, challenges, descriptor: finalDescriptor ? Array.from(finalDescriptor) : null, snapshot: shot, metrics };
 }
 
 // Map descriptor distance to a friendly 0–100 similarity. 0.5 is our match threshold.
