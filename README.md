@@ -15,6 +15,16 @@ You need Node 22.18 or later. The whole project is TypeScript, and there are no 
 
 Camera access needs `localhost` or HTTPS. To test on a phone, use a tunnel such as `ngrok http 3000`.
 
+## Deploy to Vercel
+
+`vercel.json` runs `scripts/vercel-build.ts`, which packages the app as a single Node 24 serverless function. It uses the same `handle` function as `npm start`, and nothing is compiled.
+
+1. On vercel.com, choose **Add New → Project**, import this GitHub repo and keep the defaults.
+2. Under **Environment Variables**, add `CAIMEX_API_KEY`. The other variables from `.env.example` are optional.
+3. Deploy. Every push to `main` then redeploys automatically.
+
+Without a key the deployed app still works, using its rules-based fallbacks.
+
 ## The two modes
 
 **Pensioner self-service (web or mobile)**

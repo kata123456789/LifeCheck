@@ -3,6 +3,9 @@
 //
 //   node server.ts            -> http://localhost:3000
 //
+// On Vercel the same `handle` function runs as a serverless function
+// (see scripts/vercel-build.ts), so nothing listens on a port there.
+//
 import "./server/env.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile, stat } from "node:fs/promises";
@@ -225,13 +228,18 @@ async function serveStatic(req: IncomingMessage, res: ServerResponse): Promise<v
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
-const server = createServer(async (req, res) => {
+// Behind Vercel's proxy every request comes from the proxy, so use the client
+// IP it forwards. Locally that header is spoofable, so only trust it there.
+const clientIp = (req: IncomingMessage): string =>
+  (process.env.VERCEL && String(req.headers["x-forwarded-for"] ?? "").split(",")[0]?.trim()) || req.socket.remoteAddress || "unknown";
+
+export async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://x");
   try {
     if (url.pathname.startsWith("/api/")) {
       const handler = api[`${req.method} ${url.pathname}`];
       if (!handler) throw new HttpError(404, "Unknown endpoint");
-      if (req.method === "POST") rateLimit(req.socket.remoteAddress ?? "unknown");
+      if (req.method === "POST") rateLimit(clientIp(req));
       const body = req.method === "POST" ? await readJson(req) : {};
       return send(res, 200, await handler(body));
     }
@@ -242,9 +250,9 @@ const server = createServer(async (req, res) => {
     if (status === 500) console.error(e);
     if (!res.headersSent) send(res, status, { error: status === 500 ? "Internal error" : caimex.errorMessage(e) });
   }
-});
+}
 
-server.listen(PORT, () => {
+if (!process.env.VERCEL) createServer(handle).listen(PORT, () => {
   console.log(`LifeCheck running on http://localhost:${PORT}`);
   console.log(caimex.enabled()
     ? `CAIMEx: ${caimex.config.baseUrl} · text=${caimex.config.textModels.join(">")} · vision=${caimex.config.visionModels.join(">")}`

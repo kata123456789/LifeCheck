@@ -17,5 +17,5 @@
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": true
   },
-  "include": ["server.ts", "server", "shared", "test"]
+  "include": ["server.ts", "server", "shared", "test", "scripts"]
 }
