@@ -2070,22 +2070,6 @@ langSel.addEventListener("change", () => {
 });
 applyStaticText();
 
-$("#reset").addEventListener("click", async () => {
-  const shared = store.storeMode() === "supabase";
-  if (!confirm(shared
-    ? "Reset the shared Supabase demo data? This reloads the demo pensioners, history, reviews and SMS for everyone using this demo."
-    : "Clear all demo verifications, enrolled faces, reviews and SMS?")) return;
-  const btn = $<HTMLButtonElement>("#reset");
-  btn.disabled = true;
-  try { await store.resetDemo(); }
-  catch (e) { alert(`Reset failed: ${e instanceof Error ? e.message : String(e)}`); }
-  finally { btn.disabled = false; }
-  $("#sms").hidden = true;
-  help.msgs = [];
-  refreshDbStatus();
-  route();
-});
-
 function refreshDbStatus(): void {
   const el = $("#db-status");
   const err = store.storeError();

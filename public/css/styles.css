@@ -188,7 +188,6 @@ body.menu-open { overflow: hidden; }
 .menu.open .menu-links a:nth-child(4) { animation-delay: .12s; } .menu.open .menu-links a:nth-child(5) { animation-delay: .16s; }
 
 .foot { text-align: center; color: var(--muted); font-size: .82rem; padding: 18px 24px 90px; margin: 0 40px; border-top: 1px solid var(--line); }
-.photo-credit { display: block; margin-top: 4px; opacity: .8; }
 @media (max-width: 760px) { .foot { margin: 0 18px; } }
 
 /* Layout pieces */
