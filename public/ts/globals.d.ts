@@ -12,16 +12,20 @@ export interface FaceWithExpressions extends FaceDetection { expressions?: Recor
 export interface FaceWithDescriptor extends FaceDetection { descriptor: Float32Array }
 
 type Net = { loadFromUri(url: string): Promise<void> };
+/** We always pass a canvas holding one frozen video frame (see liveness.ts grabFrame). */
+export type FaceInput = HTMLCanvasElement;
 
 export interface FaceApi {
   nets: { tinyFaceDetector: Net; faceLandmark68Net: Net; faceExpressionNet: Net; faceRecognitionNet: Net };
   TinyFaceDetectorOptions: new (o: { inputSize: number; scoreThreshold: number }) => object;
-  detectAllFaces(input: HTMLVideoElement, options: object): {
+  detectAllFaces(input: FaceInput, options: object): {
     withFaceLandmarks(): { withFaceExpressions(): Promise<FaceWithExpressions[]> };
   };
-  detectSingleFace(input: HTMLVideoElement, options: object): {
+  detectSingleFace(input: FaceInput, options: object): {
     withFaceLandmarks(): { withFaceDescriptor(): Promise<FaceWithDescriptor | undefined> };
   };
+  detectFaceLandmarks(input: FaceInput): Promise<unknown>;
+  computeFaceDescriptor(input: FaceInput): Promise<unknown>;
 }
 
 // MediaPipe Tasks Vision (ESM, imported dynamically in liveness.ts).

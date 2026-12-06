@@ -121,6 +121,14 @@ async function loadFaceApi(): Promise<boolean> {
       f.nets.faceExpressionNet.loadFromUri(MODEL_URL),
       f.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
     ]);
+    // Warm-up: the first TF.js inference compiles shaders and can stall for
+    // ~1 s. Do it now, not during the first challenge.
+    try {
+      const c = document.createElement("canvas");
+      c.width = c.height = 160;
+      await f.detectFaceLandmarks(c);
+      await f.computeFaceDescriptor(c);
+    } catch (e) { console.warn("face-api warm-up failed", e); }
     return true;
   } catch (e) {
     console.warn("face-api models failed to load", e);
@@ -171,6 +179,22 @@ export function snapshot(video: HTMLVideoElement, width = 320): string {
   if (video.classList.contains("mirrored")) { ctx.translate(c.width, 0); ctx.scale(-1, 1); }
   ctx.drawImage(video, 0, 0, c.width, c.height);
   return c.toDataURL("image/jpeg", 0.75);
+}
+
+/**
+ * Copies the current video frame (raw, unmirrored) into `c`. face-api's chained
+ * detect → landmarks → descriptor re-reads its input at every stage, so given
+ * the live <video> it can crop the face box found in one frame out of a later
+ * frame. On a slow device, with the person mid head-turn, that yields a wrong
+ * descriptor (false "different face" / "does not match"). A frozen frame
+ * keeps every stage on the same pixels.
+ */
+function grabFrame(video: HTMLVideoElement, c: HTMLCanvasElement): HTMLCanvasElement {
+  const w = video.videoWidth || 640, h = video.videoHeight || 480;
+  if (c.width !== w) c.width = w;
+  if (c.height !== h) c.height = h;
+  c.getContext("2d")!.drawImage(video, 0, 0, w, h);
+  return c;
 }
 
 export function euclidean(a: ArrayLike<number>, b: ArrayLike<number>): number {
@@ -236,8 +260,8 @@ function mpFrame(lm: MpFaceLandmarker, video: HTMLVideoElement, ts: number): Fra
   };
 }
 
-async function faceApiFrame(f: FaceApi, video: HTMLVideoElement, optsDet: object): Promise<Frame> {
-  const dets: FaceWithExpressions[] = await f.detectAllFaces(video, optsDet).withFaceLandmarks().withFaceExpressions();
+async function faceApiFrame(f: FaceApi, video: HTMLVideoElement, optsDet: object, buf: HTMLCanvasElement): Promise<Frame> {
+  const dets: FaceWithExpressions[] = await f.detectAllFaces(grabFrame(video, buf), optsDet).withFaceLandmarks().withFaceExpressions();
   if (dets.length !== 1) return { faces: dets.length, points: [], eyes: [], widthFrac: 0, yaw: 0.5, ear: 0, eyeBlink: null, smile: 0, smileThreshold: 1 };
   const det = dets[0];
   const p = det.landmarks.positions;
@@ -298,7 +322,9 @@ export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult
 
   // Identity descriptor at the start (in the background, so it doesn't stall
   // the challenge loop) to catch a face swap mid-check.
-  const describe = async () => (f && optsDet ? (await f.detectSingleFace(video, optsDet).withFaceLandmarks().withFaceDescriptor())?.descriptor ?? null : null);
+  // Separate frame buffers: describe() runs alongside the challenge loop.
+  const describeBuf = document.createElement("canvas"), frameBuf = document.createElement("canvas");
+  const describe = async () => (f && optsDet ? (await f.detectSingleFace(grabFrame(video, describeBuf), optsDet).withFaceLandmarks().withFaceDescriptor())?.descriptor ?? null : null);
   let firstDescriptor: Float32Array | null = null;
   let describing: Promise<void> | null = null;
 
@@ -325,7 +351,7 @@ export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult
       lastTs = ts;
       try { return mpFrame(lm, video, ts); } catch (e) { console.warn("Face Landmarker frame failed", e); return null; }
     }
-    return faceApiFrame(f!, video, optsDet!);
+    return faceApiFrame(f!, video, optsDet!, frameBuf);
   };
 
   // Two independent blink signals when MediaPipe runs: the eyeBlink blendshape
@@ -358,18 +384,19 @@ export async function runLiveness(opts: LivenessOptions): Promise<LivenessResult
       if (fr.faces > 1) { draw(null); onPrompt(t.multi, "warn"); hold.reset(); if (!lm) await sleep(60); continue; }
       if (fr.widthFrac < 0.2) { draw(fr); onPrompt(t.closer, "warn"); hold.reset(); continue; }
 
-      if (f && !firstDescriptor && !describing) {
-        describing = describe().then((d) => { firstDescriptor = d; }).catch(() => {}).finally(() => { describing = null; });
-      }
-
       const now = performance.now();
       const frontal = fr.yaw > 0.38 && fr.yaw < 0.62;
+      // Start-of-check identity, from a frontal frame so it compares fairly
+      // with the frontal final capture.
+      if (f && frontal && !firstDescriptor && !describing) {
+        describing = describe().then((d) => { firstDescriptor = d; }).catch(() => {}).finally(() => { describing = null; });
+      }
       metrics.maxYawLeft = Math.max(metrics.maxYawLeft, fr.yaw);
       metrics.maxYawRight = Math.min(metrics.maxYawRight, fr.yaw);
       metrics.maxHappy = Math.max(metrics.maxHappy, fr.smile);
       metrics.blinkMinEar = Math.min(metrics.blinkMinEar ?? Infinity, fr.ear);
 
-          const sBs = fr.eyeBlink != null ? blinkBs.feed(1 - fr.eyeBlink, now, frontal) : "warming";
+      const sBs = fr.eyeBlink != null ? blinkBs.feed(1 - fr.eyeBlink, now, frontal) : "warming";
       const sEar = blinkEar.feed(fr.ear, now, frontal);
       const eyesClosed = sBs === "closed" || sEar === "closed";
       draw(fr, ch === "blink" && eyesClosed);
